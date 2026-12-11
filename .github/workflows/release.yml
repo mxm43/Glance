@@ -1,0 +1,70 @@
+name: Release
+
+# Builds the portable Windows package and publishes it as a GitHub Release.
+# Push a tag (e.g. v1.0) to publish; run manually to just verify the build.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+          modules: 'qtmultimedia qtimageformats'
+          cache: true
+
+      - name: Configure
+        run: cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR"
+
+      - name: Build
+        run: cmake --build build-release
+
+      - name: Package portable folder
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging\deploy.ps1 -BuildDir build-release -OutDir dist\Glance -QtBin "$env:QT_ROOT_DIR\bin"
+
+      - name: Create zip
+        run: |
+          $version = if ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}' } else { 'dev-' + '${{ github.sha }}'.Substring(0, 8) }
+          $folder = "dist\Glance-$version"
+          Rename-Item -LiteralPath dist\Glance -NewName "Glance-$version"
+          Compress-Archive -Path $folder -DestinationPath "$folder-win64.zip" -CompressionLevel Optimal
+          "ZIP_PATH=$folder-win64.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Glance-win64
+          path: ${{ env.ZIP_PATH }}
+          retention-days: 7
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.ZIP_PATH }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            Windows x64 免安装绿色版（解压即用，含 `portable.txt`，配置与缩略图保存在程序目录）。
+
+            - 系统要求：Windows 10 1809 及以上 / Windows 11
+            - 未做代码签名，首次运行如出现 SmartScreen 提示，请选择「更多信息 → 仍要运行」
