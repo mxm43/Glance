@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(PicViewer
-    VERSION 0.1.0
+    VERSION 1.0.0
     DESCRIPTION "A fast Windows Photos-like image and video viewer"
     LANGUAGES CXX
 )

@@ -1,6 +1,6 @@
 {
   "name": "picviewer",
-  "version-string": "0.1.0",
+  "version-string": "1.0.0",
   "description": "Windows Photos-like image and video viewer",
   "dependencies": [],
   "features": {
