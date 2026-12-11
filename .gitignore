@@ -1,0 +1,49 @@
+# Build output
+/build/
+/build-release/
+/out/
+/dist/
+*.user
+*.log
+
+# Qt Creator
+CMakeLists.txt.user*
+*.autosave
+
+# Visual Studio
+.vs/
+*.vcxproj*
+*.sln
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+*.cmake.stamp
+
+# vcpkg
+/vcpkg_installed/
+
+# Compiled objects / symbols
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.idb
+*.res
+
+# QML / JS caches
+*.qmlc
+*.jsc
+
+# Tool caches
+.qtc_clangd/
+.cache/
+
+# Misc
+Thumbs.db
+desktop.ini
+
+# Local sample media used for manual testing
+/testdata/

@@ -1,0 +1,16 @@
+{
+  "name": "picviewer",
+  "version-string": "0.1.0",
+  "description": "Windows Photos-like image and video viewer",
+  "dependencies": [],
+  "features": {
+    "heif": {
+      "description": "HEIC/HEIF decoding through libheif (LGPL-3.0)",
+      "dependencies": ["libheif"]
+    },
+    "raw": {
+      "description": "Camera RAW decoding through LibRaw (LGPL-2.1)",
+      "dependencies": ["libraw"]
+    }
+  }
+}
