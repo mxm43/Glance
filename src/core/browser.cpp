@@ -2,6 +2,7 @@
 
 #include "appsettings.h"
 #include "formatregistry.h"
+#include "mediaindex.h"
 #include "mediamodel.h"
 #include "mediascanner.h"
 #include "platformutils.h"
@@ -40,6 +41,21 @@ Browser::Browser(QObject *parent)
                 m_scannedCount += items.size();
                 emit scannedCountChanged();
             });
+    // The index was emptied in the settings: list the folder from scratch.
+    connect(MediaIndex::instance(), &MediaIndex::cleared, this, &Browser::refresh);
+    connect(m_scanner, &MediaScanner::itemsUpdated, this,
+            [this](quint64 generation, const MediaItemList &items) {
+                if (generation == m_generation)
+                    m_model->updateItems(items);
+            });
+    connect(m_scanner, &MediaScanner::itemsRemoved, this,
+            [this](quint64 generation, const QStringList &paths) {
+                if (generation != m_generation)
+                    return;
+                m_model->removePaths(paths);
+                m_scannedCount = qMax(0, m_scannedCount - int(paths.size()));
+                emit scannedCountChanged();
+            });
 
     connect(m_scanner, &MediaScanner::finished, this,
             [this](quint64 generation, int total, const QStringList &failedRoots) {
@@ -61,14 +77,14 @@ Browser::Browser(QObject *parent)
     AppSettings *settings = AppSettings::instance();
     m_model->setSortKey(settings->sortKey());
     m_model->setSortAscending(settings->sortAscending());
-    m_model->setGroupByDate(settings->groupByDate());
+    m_model->setGroupMode(settings->groupMode());
 
     connect(settings, &AppSettings::sortChanged, this, [this, settings]() {
         m_model->setSortKey(settings->sortKey());
         m_model->setSortAscending(settings->sortAscending());
     });
-    connect(settings, &AppSettings::groupByDateChanged, this, [this, settings]() {
-        m_model->setGroupByDate(settings->groupByDate());
+    connect(settings, &AppSettings::groupModeChanged, this, [this, settings]() {
+        m_model->setGroupMode(settings->groupMode());
     });
     // The switches in the settings dialog write to AppSettings directly, so the
     // view must refresh itself when they change.
@@ -138,7 +154,10 @@ void Browser::loadRoots()
         if (!pictures.isEmpty() && QFileInfo(pictures).isDir())
             m_roots.append({ QDir::cleanPath(pictures), -1 });
     }
+    m_folderOrder.clear();
+    syncFolderOrder();
     emit rootsChanged();
+    emit folderOrderChanged();
 }
 
 void Browser::saveRoots() const
@@ -314,27 +333,31 @@ void Browser::openExternalPath(const QString &path)
     if (folder.isEmpty())
         return;
 
-    if (AppSettings::instance()->rememberOpenedFolder()) {
-        // Saved in the folder list, exactly like folders added through the UI.
-        addRootInternal(folder);
-    } else if (!isSavedRoot(folder)) {
-        bool known = false;
-        for (const QString &temp : std::as_const(m_tempRoots)) {
-            if (temp.compare(folder, Qt::CaseInsensitive) == 0) {
-                known = true;
-                break;
-            }
-        }
-        if (!known) {
-            m_tempRoots.append(folder);
-            emit tempRootsChanged();
-        }
-    }
+    registerExternalFolder(folder);
 
     if (info.isDir())
         openFolderPath(folder, recursive());
     else
         openFile(info.absoluteFilePath());
+}
+
+void Browser::registerExternalFolder(const QString &folder)
+{
+    if (AppSettings::instance()->rememberOpenedFolder()) {
+        // Saved in the folder list, exactly like folders added through the UI.
+        addRootInternal(folder);
+        return;
+    }
+    if (isSavedRoot(folder))
+        return;
+    for (const QString &temp : std::as_const(m_tempRoots)) {
+        if (temp.compare(folder, Qt::CaseInsensitive) == 0)
+            return;
+    }
+    m_tempRoots.append(folder);
+    syncFolderOrder();
+    emit tempRootsChanged();
+    emit folderOrderChanged();
 }
 
 bool Browser::isSavedRoot(const QString &path) const
@@ -361,6 +384,121 @@ QVariantList Browser::tempRoots() const
     return list;
 }
 
+QVariantList Browser::folderRows() const
+{
+    QVariantList list;
+    list.reserve(m_folderOrder.size());
+    for (const QString &path : m_folderOrder) {
+        const bool pinned = isSavedRoot(path);
+        QVariantMap map;
+        map.insert(QStringLiteral("path"), path);
+        map.insert(QStringLiteral("name"), folderDisplayName(path));
+        map.insert(QStringLiteral("exists"), QFileInfo(path).isDir());
+        map.insert(QStringLiteral("pinned"), pinned);
+        list.append(map);
+    }
+    return list;
+}
+
+// Keeps the visual order and the two lists telling the same story: entries that
+// are no longer in either list leave the order, and what is left follows the
+// order, so the saved list keeps the order the user arranged.
+void Browser::syncFolderOrder()
+{
+    QStringList known;
+    known.reserve(m_roots.size() + m_tempRoots.size());
+    for (const Root &root : std::as_const(m_roots))
+        known.append(root.path);
+    for (const QString &temp : std::as_const(m_tempRoots))
+        known.append(temp);
+
+    const auto indexOf = [&known](const QString &path) {
+        for (int i = 0; i < known.size(); ++i) {
+            if (known.at(i).compare(path, Qt::CaseInsensitive) == 0)
+                return i;
+        }
+        return -1;
+    };
+
+    QStringList order;
+    order.reserve(known.size());
+    for (const QString &path : std::as_const(m_folderOrder)) {
+        const int index = indexOf(path);
+        if (index >= 0 && !order.contains(known.at(index), Qt::CaseInsensitive))
+            order.append(known.at(index));
+    }
+    // Anything the order did not know about yet goes to the end, saved folders
+    // first, so a newly added folder shows up where it is expected.
+    for (const Root &root : std::as_const(m_roots)) {
+        if (!order.contains(root.path, Qt::CaseInsensitive))
+            order.append(root.path);
+    }
+    for (const QString &temp : std::as_const(m_tempRoots)) {
+        if (!order.contains(temp, Qt::CaseInsensitive))
+            order.append(temp);
+    }
+    m_folderOrder = order;
+
+    // The saved list follows the visual order, so a drag between a saved and a
+    // temporary folder is still remembered for the saved one.
+    QVector<Root> roots;
+    roots.reserve(m_roots.size());
+    for (const QString &path : std::as_const(m_folderOrder)) {
+        for (const Root &root : std::as_const(m_roots)) {
+            if (root.path.compare(path, Qt::CaseInsensitive) != 0)
+                continue;
+            bool taken = false;
+            for (const Root &already : std::as_const(roots)) {
+                if (already.path.compare(root.path, Qt::CaseInsensitive) == 0) {
+                    taken = true;
+                    break;
+                }
+            }
+            // Copying the struct keeps the recursion setting with the entry.
+            if (!taken)
+                roots.append(root);
+            break;
+        }
+    }
+    if (roots.size() == m_roots.size())
+        m_roots = roots;
+
+    QStringList temp;
+    temp.reserve(m_tempRoots.size());
+    for (const QString &path : std::as_const(m_folderOrder)) {
+        for (const QString &entry : std::as_const(m_tempRoots)) {
+            if (entry.compare(path, Qt::CaseInsensitive) == 0
+                    && !temp.contains(entry, Qt::CaseInsensitive)) {
+                temp.append(entry);
+                break;
+            }
+        }
+    }
+    if (temp.size() == m_tempRoots.size())
+        m_tempRoots = temp;
+}
+
+void Browser::publishFolders()
+{
+    syncFolderOrder();
+    saveRoots();
+    emit rootsChanged();
+    emit tempRootsChanged();
+    emit folderOrderChanged();
+    if (showingAllRoots())
+        startScan();
+}
+
+void Browser::moveFolderRow(int from, int to)
+{
+    syncFolderOrder();
+    const int count = m_folderOrder.size();
+    if (from < 0 || from >= count || to < 0 || to >= count || from == to)
+        return;
+    m_folderOrder.move(from, to);
+    publishFolders();
+}
+
 void Browser::removeTempRoot(const QString &path)
 {
     const QString cleaned = QDir::cleanPath(QDir::fromNativeSeparators(path));
@@ -368,7 +506,9 @@ void Browser::removeTempRoot(const QString &path)
         if (m_tempRoots.at(i).compare(cleaned, Qt::CaseInsensitive) != 0)
             continue;
         m_tempRoots.removeAt(i);
+        syncFolderOrder();
         emit tempRootsChanged();
+        emit folderOrderChanged();
         return;
     }
 }
@@ -380,6 +520,43 @@ void Browser::promoteTempRoot(const QString &path)
         return;
     // It is a normal folder now, so it leaves the temporary area.
     removeTempRoot(cleaned);
+}
+
+void Browser::demoteRoot(const QString &path)
+{
+    const QString cleaned = QDir::cleanPath(QDir::fromNativeSeparators(path));
+    int index = -1;
+    for (int i = 0; i < m_roots.size(); ++i) {
+        if (m_roots.at(i).path.compare(cleaned, Qt::CaseInsensitive) == 0) {
+            index = i;
+            break;
+        }
+    }
+    if (index < 0)
+        return;
+
+    m_roots.removeAt(index);
+    bool known = false;
+    for (const QString &temp : std::as_const(m_tempRoots)) {
+        if (temp.compare(cleaned, Qt::CaseInsensitive) == 0) {
+            known = true;
+            break;
+        }
+    }
+    if (!known)
+        m_tempRoots.append(cleaned);
+
+    // It keeps its place in the list and stays browsable; it just stops being
+    // one of the saved folders.
+    syncFolderOrder();
+    saveRoots();
+    emit rootsChanged();
+    emit tempRootsChanged();
+    emit folderOrderChanged();
+
+    // The folder no longer belongs to "所有文件夹".
+    if (showingAllRoots())
+        startScan();
 }
 
 void Browser::addRoot(const QUrl &url)
@@ -397,8 +574,10 @@ bool Browser::addRootInternal(const QString &path)
             return false;
     }
     m_roots.append({ cleaned, recursive() ? 1 : 0 });
+    syncFolderOrder();
     saveRoots();
     emit rootsChanged();
+    emit folderOrderChanged();
     // A folder that was only temporary is saved now, so drop the temp entry.
     for (int i = 0; i < m_tempRoots.size(); ++i) {
         if (m_tempRoots.at(i).compare(cleaned, Qt::CaseInsensitive) == 0) {
@@ -478,14 +657,46 @@ void Browser::addRootPath(const QString &path)
     showAllRoots();
 }
 
+void Browser::browseFolder(const QUrl &url)
+{
+    browseFolderPath(localPath(url));
+}
+
+void Browser::browseFolderPath(const QString &path)
+{
+    const QString cleaned = QDir::cleanPath(QDir::fromNativeSeparators(path));
+    if (cleaned.isEmpty() || !QFileInfo(cleaned).isDir())
+        return;
+    openFolderPath(cleaned, recursive());
+    // An already saved folder stays as it is; anything else only joins the
+    // unpinned part of the list, where the pin button can pick it up.
+    if (isSavedRoot(cleaned))
+        return;
+    bool known = false;
+    for (const QString &temp : std::as_const(m_tempRoots)) {
+        if (temp.compare(cleaned, Qt::CaseInsensitive) == 0) {
+            known = true;
+            break;
+        }
+    }
+    if (known)
+        return;
+    m_tempRoots.append(cleaned);
+    syncFolderOrder();
+    emit tempRootsChanged();
+    emit folderOrderChanged();
+}
+
 void Browser::removeRoot(const QString &path)
 {
     const QString cleaned = QDir::cleanPath(QDir::fromNativeSeparators(path));
     for (int i = 0; i < m_roots.size(); ++i) {
         if (m_roots.at(i).path.compare(cleaned, Qt::CaseInsensitive) == 0) {
             m_roots.removeAt(i);
+            syncFolderOrder();
             saveRoots();
             emit rootsChanged();
+            emit folderOrderChanged();
             if (showingAllRoots())
                 startScan();
             return;
@@ -497,12 +708,21 @@ void Browser::moveRoot(int from, int to)
 {
     if (from < 0 || from >= m_roots.size() || to < 0 || to >= m_roots.size() || from == to)
         return;
-    m_roots.move(from, to);
-    saveRoots();
-    emit rootsChanged();
-    // The order of the roots is also the order of the "所有文件夹" view.
-    if (showingAllRoots())
-        startScan();
+    // The saved order is part of the folder list order now, so a move between
+    // two saved folders goes through the same path as a drag in the sidebar.
+    syncFolderOrder();
+    const auto visualIndex = [this](const QString &path) {
+        for (int i = 0; i < m_folderOrder.size(); ++i) {
+            if (m_folderOrder.at(i).compare(path, Qt::CaseInsensitive) == 0)
+                return i;
+        }
+        return -1;
+    };
+    const int visualFrom = visualIndex(m_roots.at(from).path);
+    const int visualTo = visualIndex(m_roots.at(to).path);
+    if (visualFrom < 0 || visualTo < 0)
+        return;
+    moveFolderRow(visualFrom, visualTo);
 }
 
 void Browser::showAllRoots()
@@ -545,14 +765,16 @@ void Browser::handleDroppedUrls(const QList<QUrl> &urls)
             files.append(info.absoluteFilePath());
     }
 
+    // Dropped folders join the temporary area (or the saved list, when the
+    // settings ask for it) and the first one is opened.
     if (!folders.isEmpty()) {
         for (const QString &folder : folders)
-            addRootInternal(folder);
-        showAllRoots();
+            registerExternalFolder(folder);
+        openFolderPath(folders.first(), recursive());
         return;
     }
     if (!files.isEmpty())
-        openFile(files.first());
+        openExternalPath(files.first());
 }
 
 void Browser::saveSelectedPath(const QString &path)
@@ -578,6 +800,10 @@ QList<ScanRoot> Browser::scanRoots() const
 
 void Browser::startScan()
 {
+    // A scan of the previous roots may still be walking a huge (or slow,
+    // network) folder. The scanner has a single worker, so without this the
+    // new scan only starts after that one finishes and the view keeps spinning.
+    m_scanner->cancel();
     ++m_generation;
     const quint64 generation = m_generation;
 

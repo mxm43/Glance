@@ -186,15 +186,36 @@ void AppSettings::setSortAscending(bool value)
 
 bool AppSettings::groupByDate() const
 {
-    return m_settings.value(key("browser/groupByDate"), false).toBool();
+    return groupMode() == QLatin1String("date");
+}
+
+QString AppSettings::groupMode() const
+{
+    const QString stored = m_settings.value(key("browser/groupMode")).toString();
+    if (stored == QLatin1String("none") || stored == QLatin1String("date")
+        || stored == QLatin1String("type"))
+        return stored;
+    // Older builds only stored the date toggle.
+    return m_settings.value(key("browser/groupByDate"), false).toBool()
+        ? QStringLiteral("date") : QStringLiteral("none");
 }
 
 void AppSettings::setGroupByDate(bool value)
 {
-    if (groupByDate() == value)
+    setGroupMode(value ? QStringLiteral("date") : QStringLiteral("none"));
+}
+
+void AppSettings::setGroupMode(const QString &mode)
+{
+    const QString normalized = mode == QLatin1String("date") || mode == QLatin1String("type")
+        ? mode : QStringLiteral("none");
+    if (groupMode() == normalized)
         return;
-    m_settings.setValue(key("browser/groupByDate"), value);
-    emit groupByDateChanged();
+    const bool wasDate = groupByDate();
+    m_settings.setValue(key("browser/groupMode"), normalized);
+    emit groupModeChanged();
+    if (wasDate != groupByDate())
+        emit groupByDateChanged();
 }
 
 int AppSettings::thumbRowHeight() const
@@ -209,6 +230,20 @@ void AppSettings::setThumbRowHeight(int value)
         return;
     m_settings.setValue(key("browser/thumbRowHeight"), value);
     emit thumbRowHeightChanged();
+}
+
+int AppSettings::sidebarWidth() const
+{
+    return qBound(170, m_settings.value(key("appearance/sidebarWidth"), 220).toInt(), 460);
+}
+
+void AppSettings::setSidebarWidth(int value)
+{
+    value = qBound(170, value, 460);
+    if (sidebarWidth() == value)
+        return;
+    m_settings.setValue(key("appearance/sidebarWidth"), value);
+    emit sidebarWidthChanged();
 }
 
 bool AppSettings::sidebarPinned() const
@@ -303,6 +338,30 @@ void AppSettings::saveLastSession(const QString &folder, const QString &selected
 {
     m_settings.setValue(key("session/folder"), folder);
     m_settings.setValue(key("session/selected"), selectedPath);
+}
+
+bool AppSettings::isCollectionExpanded(int id) const
+{
+    if (id <= 0)
+        return false;
+    const QStringList ids =
+        m_settings.value(key("favorites/expandedCollections")).toStringList();
+    return ids.contains(QString::number(id));
+}
+
+void AppSettings::setCollectionExpanded(int id, bool expanded)
+{
+    if (id <= 0)
+        return;
+    QStringList ids = m_settings.value(key("favorites/expandedCollections")).toStringList();
+    const QString value = QString::number(id);
+    if (ids.contains(value) == expanded)
+        return;
+    if (expanded)
+        ids.append(value);
+    else
+        ids.removeAll(value);
+    m_settings.setValue(key("favorites/expandedCollections"), ids);
 }
 
 QVariantMap AppSettings::lastSession() const

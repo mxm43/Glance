@@ -27,6 +27,10 @@ class Browser : public QObject
     // Folders opened from outside (Explorer, command line) that are not saved
     // in the folder list; only shown while they are open.
     Q_PROPERTY(QVariantList tempRoots READ tempRoots NOTIFY tempRootsChanged)
+    // The sidebar folder list as one list, in the order the user arranged it:
+    // [{path, name, exists, pinned}]. Pinned folders are saved in that order,
+    // the rest only live as long as the app runs.
+    Q_PROPERTY(QVariantList folderRows READ folderRows NOTIFY folderOrderChanged)
     Q_PROPERTY(QString currentFolder READ currentFolder NOTIFY currentFolderChanged)
     Q_PROPERTY(QString title READ title NOTIFY currentFolderChanged)
     Q_PROPERTY(bool showingAllRoots READ showingAllRoots NOTIFY currentFolderChanged)
@@ -48,6 +52,7 @@ public:
     MediaModel *model() const { return m_model; }
     QVariantList roots() const;
     QVariantList tempRoots() const;
+    QVariantList folderRows() const;
     QString currentFolder() const { return m_currentFolder; }
     QString title() const;
     bool showingAllRoots() const { return m_currentFolder.isEmpty(); }
@@ -71,11 +76,23 @@ public:
     Q_INVOKABLE void openExternalPath(const QString &path);
     Q_INVOKABLE void removeTempRoot(const QString &path);
     Q_INVOKABLE void promoteTempRoot(const QString &path);
+    // The reverse: drops a saved folder back into the temporary area.
+    Q_INVOKABLE void demoteRoot(const QString &path);
     Q_INVOKABLE void addRoot(const QUrl &url);
     Q_INVOKABLE void addRootPath(const QString &path);
+    // The sidebar's "add folder" button: the folder shows up in the list and is
+    // opened, but stays unpinned (like a folder opened from outside) until the
+    // pin button is used.
+    Q_INVOKABLE void browseFolderPath(const QString &path);
+    // The folder dialog hands back a url; it has to reach the local path before
+    // the path is checked, or a "file:///..." string is not a folder at all.
+    Q_INVOKABLE void browseFolder(const QUrl &url);
     Q_INVOKABLE void removeRoot(const QString &path);
     // Drag-and-drop reordering of the sidebar folder list.
     Q_INVOKABLE void moveRoot(int from, int to);
+    // Reordering of the whole list above: any row can go anywhere, and the
+    // order of the saved folders follows it.
+    Q_INVOKABLE void moveFolderRow(int from, int to);
     // -1 follows the global setting, 0 is never recursive, 1 always.
     Q_INVOKABLE void setRootRecursion(const QString &path, int mode);
     Q_INVOKABLE int rootRecursion(const QString &path) const;
@@ -95,6 +112,8 @@ public:
 signals:
     void rootsChanged();
     void tempRootsChanged();
+    // The folder list changed, in content or in order.
+    void folderOrderChanged();
     void currentFolderChanged();
     void busyChanged();
     void scannedCountChanged();
@@ -120,12 +139,21 @@ private:
     void saveRoots() const;
     bool addRootInternal(const QString &path);
     bool isSavedRoot(const QString &path) const;
+    // Visual order of the folder list. Keeps the paths of both the saved and the
+    // temporary folders; entries that are gone from both lists are dropped.
+    void syncFolderOrder();
+    void publishFolders();
+    // Files the folder of an outside open into the saved list or the temporary
+    // area, following the "remember opened folder" setting.
+    void registerExternalFolder(const QString &folder);
     void flushExternalOpens();
 
     MediaModel *m_model = nullptr;
     MediaScanner *m_scanner = nullptr;
     QVector<Root> m_roots;
     QStringList m_tempRoots;
+    // Paths of m_roots and m_tempRoots in the order the sidebar shows them.
+    QStringList m_folderOrder;
     QString m_currentFolder;
     QString m_pendingView;
     QString m_statusText;

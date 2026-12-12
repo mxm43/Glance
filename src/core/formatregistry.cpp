@@ -1,6 +1,7 @@
 #include "formatregistry.h"
 
 #include <QFileInfo>
+#include <QSet>
 
 namespace pv {
 
@@ -76,6 +77,27 @@ Kind FormatRegistry::kindForSuffix(const QString &suffix)
 Kind FormatRegistry::kindForPath(const QString &path)
 {
     return kindForSuffix(QFileInfo(path).suffix());
+}
+
+bool FormatRegistry::needsSystemDecoder(const QString &suffix)
+{
+    // Formats Qt ships no image plugin for on Windows: HEIC/HEIF, AVIF, JPEG XL
+    // and the camera RAW files. They only decode through the system codecs
+    // (WIC), so the viewer loads them through the system image provider instead
+    // of a plain file URL.
+    static const QSet<QString> suffixes = {
+        QStringLiteral("heic"), QStringLiteral("heif"), QStringLiteral("hif"),
+        QStringLiteral("avif"), QStringLiteral("jxl"),
+        QStringLiteral("cr2"),  QStringLiteral("cr3"),  QStringLiteral("nef"),
+        QStringLiteral("nrw"),  QStringLiteral("arw"),  QStringLiteral("srf"),
+        QStringLiteral("sr2"),  QStringLiteral("dng"),  QStringLiteral("orf"),
+        QStringLiteral("rw2"),  QStringLiteral("raf"),  QStringLiteral("pef"),
+        QStringLiteral("srw"),  QStringLiteral("x3f"),  QStringLiteral("3fr"),
+        QStringLiteral("erf"),  QStringLiteral("kdc"),  QStringLiteral("mef"),
+        QStringLiteral("mos"),  QStringLiteral("mrw"),  QStringLiteral("iiq"),
+        QStringLiteral("rwl")
+    };
+    return suffixes.contains(suffix.toLower());
 }
 
 bool FormatRegistry::isAnimatedSuffix(const QString &suffix)

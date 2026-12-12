@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(PicViewer
-    VERSION 1.0.0
+    VERSION 1.0.1
     DESCRIPTION "A fast Windows Photos-like image and video viewer"
     LANGUAGES CXX
 )
@@ -49,8 +49,11 @@ set(PV_SOURCES
     src/main.cpp
     src/core/formatregistry.cpp
     src/core/mediascanner.cpp
+    src/core/mediaindex.cpp
     src/core/mediamodel.cpp
     src/core/wicdecoder.cpp
+    src/core/systemimageurl.cpp
+    src/core/systemimageprovider.cpp
     src/core/mfthumbnail.cpp
     src/core/thumbnailprovider.cpp
     src/core/favoritesmanager.cpp
@@ -69,8 +72,11 @@ set(PV_HEADERS
     src/core/formatregistry.h
     src/core/mediaitem.h
     src/core/mediascanner.h
+    src/core/mediaindex.h
     src/core/mediamodel.h
     src/core/wicdecoder.h
+    src/core/systemimageurl.h
+    src/core/systemimageprovider.h
     src/core/mfthumbnail.h
     src/core/thumbnailprovider.h
     src/core/favoritesmanager.h
@@ -82,6 +88,7 @@ set(PV_HEADERS
     src/core/platformutils.h
     src/core/dimensionstore.h
     src/core/justifiedlayout.h
+    src/core/layoutsource.h
     src/core/audioboost.h
 )
 
@@ -199,10 +206,14 @@ if (BUILD_TESTING)
         src/core/mfthumbnail.cpp
         src/core/wicdecoder.h
         src/core/wicdecoder.cpp
+        src/core/systemimageurl.h
+        src/core/systemimageurl.cpp
         src/core/dimensionstore.h
         src/core/dimensionstore.cpp
         src/core/mediascanner.h
         src/core/mediascanner.cpp
+        src/core/mediaindex.h
+        src/core/mediaindex.cpp
         src/core/appsettings.h
         src/core/appsettings.cpp
     )

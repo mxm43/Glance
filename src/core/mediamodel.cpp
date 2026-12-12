@@ -1,7 +1,10 @@
 #include "mediamodel.h"
 
 #include "dimensionstore.h"
+#include "formatregistry.h"
 #include "justifiedlayout.h"
+#include "platformutils.h"
+#include "systemimageurl.h"
 #include "thumbnailprovider.h"
 
 #include <QDateTime>
@@ -11,6 +14,7 @@
 #include <QUrl>
 
 #include <algorithm>
+#include <cstring>
 
 namespace pv {
 
@@ -18,42 +22,60 @@ namespace {
 
 const char *kKindImage = "image";
 const char *kKindVideo = "video";
+// More separate insertions than this become a model reset.
+constexpr int kMaxInsertSegments = 64;
+
+int compareKeys(const QByteArray &a, const QByteArray &b)
+{
+    const qsizetype n = qMin(a.size(), b.size());
+    const int cmp = n > 0 ? std::memcmp(a.constData(), b.constData(), size_t(n)) : 0;
+    if (cmp != 0)
+        return cmp;
+    return a.size() < b.size() ? -1 : (a.size() > b.size() ? 1 : 0);
+}
 
 } // namespace
 
 MediaModel::MediaModel(QObject *parent)
     : QAbstractListModel(parent)
 {
-    m_collator.setNumericMode(true);
-    m_collator.setCaseSensitivity(Qt::CaseInsensitive);
-    m_collator.setIgnorePunctuation(false);
-
     m_aspectTimer = new QTimer(this);
     m_aspectTimer->setSingleShot(true);
-    m_aspectTimer->setInterval(120);
+    m_aspectTimer->setInterval(40);
     connect(m_aspectTimer, &QTimer::timeout, this, &MediaModel::aspectsChanged);
 
+    // Scanned items are merged at most this often (the first batch at once).
+    m_mergeTimer = new QTimer(this);
+    m_mergeTimer->setSingleShot(true);
+    m_mergeTimer->setInterval(250);
+    connect(m_mergeTimer, &QTimer::timeout, this, [this]() {
+        if (m_pending.isEmpty())
+            return;
+        flushPending();
+        m_mergeTimer->start();
+    });
+
+    m_resortTimer = new QTimer(this);
+    m_resortTimer->setSingleShot(true);
+    m_resortTimer->setInterval(800);
+    connect(m_resortTimer, &QTimer::timeout, this, [this]() {
+        if (m_sortKey == QLatin1String("dimensions"))
+            rebuild();
+    });
+
     connect(DimensionStore::instance(), &DimensionStore::dimensionsReady, this,
-            [this](const QHash<QString, QSize> &sizes) {
-                bool changed = false;
-                for (MediaItem &item : m_all) {
-                    const auto it = sizes.constFind(item.path);
-                    if (it != sizes.constEnd() && item.dimensions != *it) {
-                        item.dimensions = *it;
-                        changed = true;
-                    }
-                }
-                if (changed)
-                    scheduleAspectsChanged();
-            });
+            &MediaModel::applySizes);
 
     connect(DimensionStore::instance(), &DimensionStore::durationsReady, this,
             [this](const QHash<QString, qint64> &durations) {
                 bool changed = false;
-                for (MediaItem &item : m_all) {
-                    const auto it = durations.constFind(item.path);
-                    if (it != durations.constEnd() && item.durationMs != *it) {
-                        item.durationMs = *it;
+                for (auto it = durations.constBegin(); it != durations.constEnd(); ++it) {
+                    const auto index = m_indexByPath.constFind(it.key());
+                    if (index == m_indexByPath.constEnd())
+                        continue;
+                    MediaItem &item = m_all[*index];
+                    if (item.durationMs != it.value()) {
+                        item.durationMs = it.value();
                         changed = true;
                     }
                 }
@@ -71,29 +93,99 @@ MediaModel::MediaModel(QObject *parent)
                 if (url.isEmpty())
                     return;
 
-                const auto rowIt = m_rowByPath.constFind(path);
-                if (rowIt == m_rowByPath.constEnd())
+                const auto indexIt = m_indexByPath.constFind(path);
+                if (indexIt == m_indexByPath.constEnd())
                     return;
 
-                const int row = *rowIt;
-                const int allIndex = m_visible.at(row);
-                MediaItem &item = m_all[allIndex];
+                MediaItem &item = m_all[*indexIt];
                 // Video frames ignore rotation; keep a probed video size.
-                const bool update = dimensions.isValid() && item.dimensions != dimensions
-                    && (item.kind != Kind::Video || !item.dimensions.isValid());
+                const bool update = !dimensions.isEmpty() && item.dimensions != dimensions
+                    && (item.kind != Kind::Video || item.dimensions.isEmpty());
                 if (update) {
                     item.dimensions = dimensions;
                     DimensionStore::instance()->record(item.path, item.modified, dimensions);
                     scheduleAspectsChanged();
+                    if (m_sortKey == QLatin1String("dimensions"))
+                        m_resortTimer->start();
                 }
                 if (size != ThumbnailProvider::kGridSize)
                     return;
 
+                const int row = rowOfPath(path);
+                if (row < 0)
+                    return;
                 const QModelIndex modelIndex = index(row);
                 emit dataChanged(modelIndex, modelIndex,
                                  { ThumbUrlRole, HasThumbRole, WidthRole, HeightRole,
                                    DimensionsTextRole });
             });
+}
+
+void MediaModel::applySizes(const QHash<QString, QSize> &sizes)
+{
+    bool changed = false;
+    for (auto it = sizes.constBegin(); it != sizes.constEnd(); ++it) {
+        const auto index = m_indexByPath.constFind(it.key());
+        if (index != m_indexByPath.constEnd()) {
+            MediaItem &item = m_all[*index];
+            if (item.dimensions != it.value()) {
+                item.dimensions = it.value();
+                changed = true;
+            }
+            continue;
+        }
+        const auto pending = m_pendingByPath.constFind(it.key());
+        if (pending != m_pendingByPath.constEnd())
+            m_pending[*pending].dimensions = it.value();
+    }
+    if (!changed)
+        return;
+    scheduleAspectsChanged();
+    if (m_sortKey == QLatin1String("dimensions"))
+        m_resortTimer->start();
+}
+
+qreal MediaModel::layoutAspect(int row) const
+{
+    if (row < 0 || row >= m_visible.size())
+        return 0;
+    const MediaItem &item = m_all.at(m_visible.at(row));
+    if (!item.dimensions.isValid())
+        return 0;
+    return JustifiedLayout::aspectFor(item.dimensions.width(), item.dimensions.height(),
+                                      item.kind == Kind::Video);
+}
+
+void MediaModel::requestAspects(const QList<int> &rows)
+{
+    DimensionStore *store = DimensionStore::instance();
+    QList<DimensionStore::Request> requests;
+    QHash<QString, QSize> known;
+    bool durations = false;
+    for (int row : rows) {
+        if (row < 0 || row >= m_visible.size())
+            continue;
+        MediaItem &item = m_all[m_visible.at(row)];
+        if (item.dimensions.isValid())
+            continue;
+        QSize size;
+        qint64 duration = 0;
+        if (store->lookup(item.path, item.modified, &size, &duration)) {
+            known.insert(item.path, size);
+            if (duration > 0 && item.durationMs != duration) {
+                item.durationMs = duration;
+                durations = true;
+            }
+        } else
+            requests.append({ item.path, item.modified, item.kind == Kind::Video });
+    }
+    store->request(requests, this, true);
+    if (!known.isEmpty())
+        applySizes(known);
+    if (durations) {
+        ++m_dataRevision;
+        emit dataRevisionChanged();
+    }
 }
 
 void MediaModel::scheduleAspectsChanged()
@@ -153,7 +245,7 @@ QVariant MediaModel::data(const QModelIndex &index, int role) const
     case HeightRole:
         return item.dimensions.height();
     case DimensionsTextRole:
-        if (!item.dimensions.isValid())
+        if (item.dimensions.isEmpty())
             return QString();
         return QStringLiteral("%1 × %2")
             .arg(item.dimensions.width())
@@ -166,7 +258,7 @@ QVariant MediaModel::data(const QModelIndex &index, int role) const
                     ->urlFor(item.path, item.suffix, item.modified, ThumbnailProvider::kGridSize)
                     .isEmpty();
     case DateGroupRole:
-        return m_groupByDate ? dateGroupFor(item) : QString();
+        return m_groupMode == QLatin1String("date") ? dateGroupFor(item) : QString();
     case SelectedRole:
         return m_selected.contains(item.path);
     default:
@@ -231,21 +323,37 @@ void MediaModel::setFilterText(const QString &text)
 
 void MediaModel::setGroupByDate(bool enabled)
 {
-    if (m_groupByDate == enabled)
+    setGroupMode(enabled ? QStringLiteral("date") : QStringLiteral("none"));
+}
+
+void MediaModel::setGroupMode(const QString &mode)
+{
+    const QString normalized = mode == QLatin1String("date") || mode == QLatin1String("type")
+        ? mode : QStringLiteral("none");
+    if (m_groupMode == normalized)
         return;
-    m_groupByDate = enabled;
-    emit groupByDateChanged();
-    // Grouping changes the order (date first, then the chosen sort key).
+    const bool wasDate = groupByDate();
+    m_groupMode = normalized;
+    emit groupModeChanged();
+    if (wasDate != groupByDate())
+        emit groupByDateChanged();
+    // Grouping changes the order (group first, then the chosen sort key).
     rebuild();
 }
 
 void MediaModel::clear()
 {
     DimensionStore::instance()->cancel(this);
+    m_mergeTimer->stop();
+    m_resortTimer->stop();
     beginResetModel();
     m_all.clear();
     m_visible.clear();
+    m_indexByPath.clear();
     m_rowByPath.clear();
+    m_rowsDirty = true;
+    m_pending.clear();
+    m_pendingByPath.clear();
     m_selected.clear();
     endResetModel();
     emit countChanged();
@@ -253,145 +361,330 @@ void MediaModel::clear()
     emit itemsChanged();
 }
 
+void MediaModel::prepare(MediaItem &item)
+{
+    if (item.nameKey.isEmpty())
+        item.nameKey = naturalSortKey(item.fileName);
+    if (!item.day.isValid())
+        item.day = groupDay(item);
+}
+
 void MediaModel::appendItems(const MediaItemList &incoming)
 {
     if (incoming.isEmpty())
         return;
 
-    // Fill in sizes known from earlier runs; probe the rest in the background.
-    MediaItemList items = incoming;
-    QList<DimensionStore::Request> probes;
-    DimensionStore *store = DimensionStore::instance();
-    for (MediaItem &item : items) {
-        if (item.dimensions.isValid())
+    MediaItemList updates;
+    for (const MediaItem &item : incoming) {
+        if (m_indexByPath.contains(item.path)) {
+            updates.append(item);
             continue;
-        QSize size;
-        qint64 duration = 0;
-        if (store->lookup(item.path, item.modified, &size, &duration)) {
-            item.dimensions = size;
-            item.durationMs = duration;
-        } else {
-            probes.append({ item.path, item.modified, item.kind == Kind::Video });
         }
-    }
-    if (!probes.isEmpty())
-        store->request(probes, this);
-
-    int matching = 0;
-    if (m_filterText.isEmpty()) {
-        matching = items.size();
-    } else {
-        for (const MediaItem &item : items) {
-            if (matchesFilter(item))
-                ++matching;
+        const auto pending = m_pendingByPath.constFind(item.path);
+        if (pending != m_pendingByPath.constEnd()) {
+            m_pending[*pending] = item;
+            continue;
         }
+        m_pendingByPath.insert(item.path, m_pending.size());
+        m_pending.append(item);
     }
+    if (!updates.isEmpty())
+        updateItems(updates);
 
-    if (matching == 0) {
-        m_all.reserve(m_all.size() + items.size());
-        for (const MediaItem &item : items)
-            m_all.append(item);
+    if (!m_pending.isEmpty() && !m_mergeTimer->isActive()) {
+        flushPending();
+        m_mergeTimer->start();
+    }
+}
+
+void MediaModel::flushPending()
+{
+    if (m_pending.isEmpty())
+        return;
+    const MediaItemList items = std::move(m_pending);
+    m_pending.clear();
+    m_pendingByPath.clear();
+    insertSorted(items);
+}
+
+void MediaModel::insertSorted(const MediaItemList &items)
+{
+    if (items.isEmpty())
+        return;
+
+    QVector<int> fresh;
+    fresh.reserve(items.size());
+    m_all.reserve(m_all.size() + items.size());
+    for (MediaItem item : items) {
+        prepare(item);
+        const int index = m_all.size();
+        m_indexByPath.insert(item.path, index);
+        const bool visible = matchesFilter(item);
+        m_all.append(std::move(item));
+        if (visible)
+            fresh.append(index);
+    }
+    if (m_sortKey == QLatin1String("dimensions"))
+        requestAllSizes();
+    if (fresh.isEmpty()) {
+        emit itemsChanged();
         return;
     }
 
-    const int firstRow = m_visible.size();
-    beginInsertRows(QModelIndex(), firstRow, firstRow + matching - 1);
+    std::sort(fresh.begin(), fresh.end(), [this](int a, int b) { return before(a, b); });
+    m_rowsDirty = true;
 
-    m_all.reserve(m_all.size() + items.size());
-    for (const MediaItem &item : items) {
-        const int allIndex = m_all.size();
-        m_all.append(item);
-        if (matchesFilter(item)) {
-            m_rowByPath.insert(item.path, m_visible.size());
-            m_visible.append(allIndex);
+    if (m_visible.isEmpty()) {
+        beginInsertRows(QModelIndex(), 0, fresh.size() - 1);
+        m_visible = std::move(fresh);
+        endInsertRows();
+    } else {
+        QVector<int> merged;
+        merged.reserve(m_visible.size() + fresh.size());
+        std::merge(m_visible.cbegin(), m_visible.cend(), fresh.cbegin(), fresh.cend(),
+                   std::back_inserter(merged), [this](int a, int b) { return before(a, b); });
+
+        // New entries have the highest m_all indices.
+        const int firstNew = m_all.size() - items.size();
+        int segments = 0;
+        for (int i = 0; i < merged.size(); ++i) {
+            if (merged.at(i) >= firstNew && (i == 0 || merged.at(i - 1) < firstNew))
+                ++segments;
+        }
+        if (segments > kMaxInsertSegments) {
+            beginResetModel();
+            m_visible = std::move(merged);
+            endResetModel();
+        } else {
+            for (int i = 0; i < merged.size();) {
+                if (merged.at(i) < firstNew) {
+                    ++i;
+                    continue;
+                }
+                int end = i;
+                while (end < merged.size() && merged.at(end) >= firstNew)
+                    ++end;
+                beginInsertRows(QModelIndex(), i, end - 1);
+                m_visible.insert(i, end - i, 0);
+                for (int k = i; k < end; ++k)
+                    m_visible[k] = merged.at(k);
+                endInsertRows();
+                i = end;
+            }
         }
     }
-
-    endInsertRows();
     emit countChanged();
     emit itemsChanged();
 }
 
 void MediaModel::finishScan()
 {
-    rebuild();
+    m_mergeTimer->stop();
+    flushPending();
     emit itemsChanged();
+}
+
+void MediaModel::updateItems(const MediaItemList &items)
+{
+    QVector<int> indices;
+    MediaItemList replacements;
+    for (const MediaItem &item : items) {
+        const auto pending = m_pendingByPath.constFind(item.path);
+        if (pending != m_pendingByPath.constEnd()) {
+            m_pending[*pending] = item;
+            continue;
+        }
+        const auto index = m_indexByPath.constFind(item.path);
+        if (index == m_indexByPath.constEnd())
+            continue;
+        MediaItem replacement = item;
+        const MediaItem &old = m_all.at(*index);
+        if (replacement.dimensions.isEmpty() && old.modified == replacement.modified)
+            replacement.dimensions = old.dimensions;
+        indices.append(*index);
+        replacements.append(replacement);
+    }
+    if (indices.isEmpty())
+        return;
+    // Re-inserting puts the entry where its new values sort.
+    removeIndices(indices, true);
+    insertSorted(replacements);
 }
 
 void MediaModel::removePaths(const QStringList &paths)
 {
     if (paths.isEmpty())
         return;
-    const QSet<QString> removed(paths.begin(), paths.end());
-
-    MediaItemList remaining;
-    remaining.reserve(m_all.size());
-    for (const MediaItem &item : m_all) {
-        if (!removed.contains(item.path))
-            remaining.append(item);
+    QVector<int> indices;
+    bool pendingChanged = false;
+    for (const QString &path : paths) {
+        const auto index = m_indexByPath.constFind(path);
+        if (index != m_indexByPath.constEnd())
+            indices.append(*index);
+        if (m_pendingByPath.contains(path))
+            pendingChanged = true;
     }
-    if (remaining.size() == m_all.size())
-        return;
+    if (pendingChanged) {
+        const QSet<QString> removed(paths.begin(), paths.end());
+        MediaItemList kept;
+        m_pendingByPath.clear();
+        for (const MediaItem &item : std::as_const(m_pending)) {
+            if (removed.contains(item.path))
+                continue;
+            m_pendingByPath.insert(item.path, kept.size());
+            kept.append(item);
+        }
+        m_pending = std::move(kept);
+    }
+    if (!indices.isEmpty())
+        removeIndices(indices, false);
+}
 
-    beginResetModel();
-    m_all = std::move(remaining);
-    for (const QString &path : paths)
-        m_selected.remove(path);
-    rebuildRowIndex();
-    endResetModel();
-    emit countChanged();
-    emit selectionChanged();
+void MediaModel::removeIndices(const QVector<int> &indices, bool keepSelection)
+{
+    QVector<bool> dead(m_all.size(), false);
+    for (int index : indices)
+        dead[index] = true;
+
+    // Visible rows to remove, as runs from the end.
+    struct Run
+    {
+        int first;
+        int last;
+    };
+    QVector<Run> runs;
+    for (int row = m_visible.size() - 1; row >= 0; --row) {
+        if (!dead.at(m_visible.at(row)))
+            continue;
+        if (!runs.isEmpty() && runs.last().first == row + 1)
+            runs.last().first = row;
+        else
+            runs.append({ row, row });
+    }
+
+    bool selectionChanged = false;
+    if (!keepSelection) {
+        for (int index : indices)
+            selectionChanged |= m_selected.remove(m_all.at(index).path);
+    }
+
+    // Compact m_all and renumber.
+    QVector<int> renumber(m_all.size(), -1);
+    MediaItemList remaining;
+    remaining.reserve(m_all.size() - indices.size());
+    for (int i = 0; i < m_all.size(); ++i) {
+        if (dead.at(i))
+            continue;
+        renumber[i] = remaining.size();
+        remaining.append(m_all.at(i));
+    }
+
+    auto applyCompaction = [&]() {
+        m_all = std::move(remaining);
+        m_indexByPath.clear();
+        m_indexByPath.reserve(m_all.size());
+        for (int i = 0; i < m_all.size(); ++i)
+            m_indexByPath.insert(m_all.at(i).path, i);
+        QVector<int> visible;
+        visible.reserve(m_visible.size());
+        for (int index : std::as_const(m_visible)) {
+            if (renumber.at(index) >= 0)
+                visible.append(renumber.at(index));
+        }
+        m_visible = std::move(visible);
+        m_rowsDirty = true;
+    };
+
+    if (runs.size() > kMaxInsertSegments) {
+        beginResetModel();
+        applyCompaction();
+        endResetModel();
+    } else {
+        // m_visible keeps referring to the old m_all while rows are removed.
+        for (const Run &run : std::as_const(runs)) {
+            beginRemoveRows(QModelIndex(), run.first, run.last);
+            m_visible.remove(run.first, run.last - run.first + 1);
+            m_rowsDirty = true;
+            endRemoveRows();
+        }
+        applyCompaction();
+    }
+
+    if (!runs.isEmpty())
+        emit countChanged();
+    if (selectionChanged)
+        emit this->selectionChanged();
     emit itemsChanged();
 }
 
 void MediaModel::rebuild()
 {
     beginResetModel();
-    rebuildRowIndex();
-    endResetModel();
-    emit countChanged();
-}
-
-void MediaModel::rebuildRowIndex()
-{
     m_visible.clear();
     m_visible.reserve(m_all.size());
     for (int i = 0; i < m_all.size(); ++i) {
         if (matchesFilter(m_all.at(i)))
             m_visible.append(i);
     }
+    sortVisible();
+    m_rowsDirty = true;
+    endResetModel();
+    emit countChanged();
+    if (m_sortKey == QLatin1String("dimensions"))
+        requestAllSizes();
+}
 
-    if (m_visible.size() > 1) {
-        if (m_groupByDate) {
-            // Newest day first, unless the user explicitly sorts by date ascending.
-            const bool oldestFirst = m_sortAscending
-                                     && (m_sortKey == QLatin1String("created")
-                                         || m_sortKey == QLatin1String("modified"));
-            QVector<QDate> days(m_all.size());
-            for (int index : std::as_const(m_visible))
-                days[index] = groupDay(m_all.at(index));
-            std::stable_sort(m_visible.begin(), m_visible.end(),
-                             [this, &days, oldestFirst](int a, int b) {
-                const QDate &da = days.at(a);
-                const QDate &db = days.at(b);
-                if (da != db) {
-                    if (!da.isValid() || !db.isValid())
-                        return da.isValid(); // unknown dates go last
-                    return oldestFirst ? da < db : da > db;
-                }
-                return lessThan(m_all.at(a), m_all.at(b));
-            });
-        } else {
-            std::stable_sort(m_visible.begin(), m_visible.end(), [this](int a, int b) {
-                return lessThan(m_all.at(a), m_all.at(b));
-            });
-        }
+void MediaModel::sortVisible()
+{
+    std::sort(m_visible.begin(), m_visible.end(), [this](int a, int b) { return before(a, b); });
+}
+
+void MediaModel::requestAllSizes()
+{
+    // Sorting by size needs every size; read them in the background.
+    QList<DimensionStore::Request> requests;
+    for (const MediaItem &item : std::as_const(m_all)) {
+        if (!item.dimensions.isValid())
+            requests.append({ item.path, item.modified, item.kind == Kind::Video });
     }
+    if (!requests.isEmpty())
+        DimensionStore::instance()->request(requests, this, false);
+}
 
-    m_rowByPath.clear();
-    m_rowByPath.reserve(m_visible.size());
-    for (int row = 0; row < m_visible.size(); ++row)
-        m_rowByPath.insert(m_all.at(m_visible.at(row)).path, row);
+const QHash<QString, int> &MediaModel::rowIndex() const
+{
+    if (m_rowsDirty) {
+        m_rowByPath.clear();
+        m_rowByPath.reserve(m_visible.size());
+        for (int row = 0; row < m_visible.size(); ++row)
+            m_rowByPath.insert(m_all.at(m_visible.at(row)).path, row);
+        m_rowsDirty = false;
+    }
+    return m_rowByPath;
+}
+
+bool MediaModel::before(int a, int b) const
+{
+    const MediaItem &x = m_all.at(a);
+    const MediaItem &y = m_all.at(b);
+    if (m_groupMode == QLatin1String("date")) {
+        // Newest day first, unless the user explicitly sorts by date ascending.
+        const bool oldestFirst = m_sortAscending
+                                 && (m_sortKey == QLatin1String("created")
+                                     || m_sortKey == QLatin1String("modified"));
+        if (x.day != y.day) {
+            if (!x.day.isValid() || !y.day.isValid())
+                return x.day.isValid(); // unknown dates go last
+            return oldestFirst ? x.day < y.day : x.day > y.day;
+        }
+    } else if (m_groupMode == QLatin1String("type")) {
+        // Pictures first, videos after them, each part in the sort order.
+        const int rankX = kindRank(x);
+        const int rankY = kindRank(y);
+        if (rankX != rankY)
+            return rankX < rankY;
+    }
+    return lessThan(x, y);
 }
 
 bool MediaModel::matchesFilter(const MediaItem &item) const
@@ -418,14 +711,17 @@ bool MediaModel::lessThan(const MediaItem &a, const MediaItem &b) const
         if (a.suffix != b.suffix)
             return ascending(a.suffix < b.suffix);
     } else if (m_sortKey == QLatin1String("dimensions")) {
-        const qint64 areaA = qint64(a.dimensions.width()) * a.dimensions.height();
-        const qint64 areaB = qint64(b.dimensions.width()) * b.dimensions.height();
+        auto area = [](const QSize &size) {
+            return size.isEmpty() ? qint64(0) : qint64(size.width()) * size.height();
+        };
+        const qint64 areaA = area(a.dimensions);
+        const qint64 areaB = area(b.dimensions);
         if (areaA != areaB)
             return ascending(areaA < areaB);
     }
 
     // Fall back to a natural file name comparison so equal keys stay stable.
-    const int cmp = m_collator.compare(a.fileName, b.fileName);
+    const int cmp = compareKeys(a.nameKey, b.nameKey);
     if (cmp != 0)
         return ascending(cmp < 0);
     return ascending(a.path < b.path);
@@ -433,6 +729,8 @@ bool MediaModel::lessThan(const MediaItem &a, const MediaItem &b) const
 
 QDate MediaModel::groupDay(const MediaItem &item)
 {
+    if (item.day.isValid())
+        return item.day;
     const QDateTime date = item.created.isValid() ? item.created : item.modified;
     return date.isValid() ? date.date() : QDate();
 }
@@ -481,6 +779,14 @@ QVariantMap MediaModel::entryAt(int row) const
     map.insert(QStringLiteral("thumbUrl"),
                ThumbnailProvider::instance()->urlFor(item.path, item.suffix, item.modified,
                                                      ThumbnailProvider::kGridSize));
+    // Formats without a Qt image plugin only decode through the system codecs,
+    // so the viewer must not load them from a file:// URL.
+    map.insert(QStringLiteral("usesSystemDecoder"),
+               FormatRegistry::needsSystemDecoder(item.suffix));
+    map.insert(QStringLiteral("viewUrl"),
+               FormatRegistry::needsSystemDecoder(item.suffix)
+                   ? systemImageUrl(item.path, item.modified)
+                   : QUrl::fromLocalFile(item.path).toString());
     return map;
 }
 
@@ -493,15 +799,16 @@ QString MediaModel::pathAt(int row) const
 
 int MediaModel::rowOfPath(const QString &path) const
 {
-    return m_rowByPath.value(path, -1);
+    return rowIndex().value(path, -1);
 }
 
-QString MediaModel::thumbUrlAt(int row, int size) const
+QString MediaModel::thumbUrlAt(int row, int size, bool generate) const
 {
     if (row < 0 || row >= m_visible.size())
         return QString();
     const MediaItem &item = m_all.at(m_visible.at(row));
-    return ThumbnailProvider::instance()->urlFor(item.path, item.suffix, item.modified, size);
+    return ThumbnailProvider::instance()->urlFor(item.path, item.suffix, item.modified, size,
+                                                 generate);
 }
 
 QList<qreal> MediaModel::aspectRatios() const
@@ -518,16 +825,42 @@ QList<qreal> MediaModel::aspectRatios() const
 
 QString MediaModel::groupLabelAt(int row) const
 {
-    if (!m_groupByDate || row < 0 || row >= m_visible.size())
+    if (!grouped() || row < 0 || row >= m_visible.size())
         return QString();
+    if (m_groupMode == QLatin1String("type"))
+        return kindLabel(m_all.at(m_visible.at(row)));
     return dateGroupFor(m_all.at(m_visible.at(row)));
 }
 
 QVariantList MediaModel::groupLayout() const
 {
     QVariantList groups;
-    if (!m_groupByDate || m_visible.isEmpty())
+    if (!grouped() || m_visible.isEmpty())
         return groups;
+
+    if (m_groupMode == QLatin1String("type")) {
+        int start = 0;
+        int rank = kindRank(m_all.at(m_visible.at(0)));
+        auto flush = [&](int end) {
+            QVariantMap group;
+            group.insert(QStringLiteral("label"), kindLabel(m_all.at(m_visible.at(start))));
+            group.insert(QStringLiteral("start"), start);
+            group.insert(QStringLiteral("count"), end - start);
+            group.insert(QStringLiteral("year"), 0);
+            group.insert(QStringLiteral("month"), 0);
+            groups.append(group);
+        };
+        for (int row = 1; row < m_visible.size(); ++row) {
+            const int current = kindRank(m_all.at(m_visible.at(row)));
+            if (current != rank) {
+                flush(row);
+                start = row;
+                rank = current;
+            }
+        }
+        flush(m_visible.size());
+        return groups;
+    }
 
     int start = 0;
     QDate day = groupDay(m_all.at(m_visible.at(0)));
@@ -538,6 +871,9 @@ QVariantList MediaModel::groupLayout() const
         group.insert(QStringLiteral("count"), end - start);
         group.insert(QStringLiteral("year"), day.isValid() ? day.year() : 0);
         group.insert(QStringLiteral("month"), day.isValid() ? day.month() : 0);
+        // Julian day of the group's date: the timeline places its marks and
+        // turns clicks back into dates with it.
+        group.insert(QStringLiteral("day"), day.isValid() ? day.toJulianDay() : 0);
         groups.append(group);
     };
     for (int row = 1; row < m_visible.size(); ++row) {
@@ -550,6 +886,16 @@ QVariantList MediaModel::groupLayout() const
     }
     flush(m_visible.size());
     return groups;
+}
+
+int MediaModel::kindRank(const MediaItem &item)
+{
+    return item.kind == Kind::Video ? 1 : 0;
+}
+
+QString MediaModel::kindLabel(const MediaItem &item)
+{
+    return item.kind == Kind::Video ? QStringLiteral("视频") : QStringLiteral("图片");
 }
 
 int MediaModel::nextVideoRow(int from) const

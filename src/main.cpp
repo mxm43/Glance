@@ -2,6 +2,7 @@
 #include "core/browser.h"
 #include "core/fileassociation.h"
 #include "core/platformutils.h"
+#include "core/systemimageprovider.h"
 
 #include <QCommandLineParser>
 #include <QDir>
@@ -50,11 +51,32 @@ bool forwardToRunningWindow(const QStringList &paths)
     socket.connectToServer(QString::fromLatin1(kOpenServerName));
     if (!socket.waitForConnected(600))
         return false;
+    // Explorer granted this process the foreground right when the user
+    // double-clicked, and it is about to exit. Pass that right on so the
+    // running window may raise itself instead of only flashing in the taskbar.
+    AllowSetForegroundWindow(ASFW_ANY);
     socket.write(paths.join(QLatin1Char('\n')).toUtf8());
     socket.flush();
     socket.waitForBytesWritten(600);
     socket.disconnectFromServer();
     return true;
+}
+
+// Brings the already running window back to the front for a handed-over path.
+// The permission comes from forwardToRunningWindow() in the other process.
+void raiseMainWindow(QQmlApplicationEngine &engine)
+{
+    const QList<QObject *> roots = engine.rootObjects();
+    for (QObject *object : roots) {
+        auto *window = qobject_cast<QWindow *>(object);
+        if (!window)
+            continue;
+        if (window->visibility() == QWindow::Minimized)
+            window->showNormal();
+        window->raise();
+        window->requestActivate();
+        return;
+    }
 }
 
 } // namespace
@@ -108,34 +130,40 @@ int main(int argc, char *argv[])
 
     // Listen for later opens; only the first process owns the name, and the
     // failure is harmless in the "new window" mode.
+    QQmlApplicationEngine engine;
+    // HEIC/HEIF, AVIF and RAW have no Qt image plugin, so the viewer loads them
+    // through the Windows codecs instead of a file:// source.
+    engine.addImageProvider(QStringLiteral("system"),
+                            new pv::SystemImageProvider);
     auto *openServer = new QLocalServer(&app);
     openServer->listen(QString::fromLatin1(kOpenServerName));
-    QObject::connect(openServer, &QLocalServer::newConnection, openServer, [openServer]() {
+    QObject::connect(openServer, &QLocalServer::newConnection, openServer,
+                     [openServer, &engine]() {
+        const auto handlePath = [&engine](const QString &path) {
+            if (path.isEmpty())
+                return;
+            pv::Browser::postExternalOpen(path);
+            raiseMainWindow(engine);
+        };
         while (QLocalSocket *socket = openServer->nextPendingConnection()) {
             auto *buffer = new QByteArray;
-            QObject::connect(socket, &QLocalSocket::readyRead, socket, [socket, buffer]() {
+            QObject::connect(socket, &QLocalSocket::readyRead, socket, [socket, buffer, handlePath]() {
                 buffer->append(socket->readAll());
                 const QList<QByteArray> lines = buffer->split('\n');
                 buffer->clear();
                 buffer->append(lines.last());
-                for (int i = 0; i < lines.size() - 1; ++i) {
-                    const QString path = QString::fromUtf8(lines.at(i)).trimmed();
-                    if (!path.isEmpty())
-                        pv::Browser::postExternalOpen(path);
-                }
+                for (int i = 0; i < lines.size() - 1; ++i)
+                    handlePath(QString::fromUtf8(lines.at(i)).trimmed());
             });
             QObject::connect(socket, &QLocalSocket::disconnected, socket,
-                             [socket, buffer]() {
-                                 const QString path = QString::fromUtf8(*buffer).trimmed();
-                                 if (!path.isEmpty())
-                                     pv::Browser::postExternalOpen(path);
+                             [socket, buffer, handlePath]() {
+                                 handlePath(QString::fromUtf8(*buffer).trimmed());
                                  delete buffer;
                                  socket->deleteLater();
                              });
         }
     });
 
-    QQmlApplicationEngine engine;
     pv::FileAssociation::instance()->refreshRegisteredPaths();
     QObject::connect(
         &engine, &QQmlApplicationEngine::objectCreationFailed, &app,

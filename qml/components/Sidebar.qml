@@ -10,7 +10,6 @@ Rectangle {
     property bool expanded: true
     property bool pinned: false
     property int railWidth: 48
-    property int fullWidth: 220
 
     // The settings gear keeps one fixed spot across both states, so the two
     // footers share the same margin and height and the glyph is centred on the
@@ -22,11 +21,13 @@ Rectangle {
     // Changes whenever favorite folders may have changed; the collection list
     // alone does not change when only a folder entry is added.
     property int favoritesRevision: 0
-    // Folders opened from outside that are not part of the saved folder list.
-    property var tempRoots: []
-    property var roots: []
+    // The folder list as one ordered set, straight from the browser: [{path, name,
+    // exists, pinned}]. Any row can be dragged anywhere in it.
+    property var folderRows: []
     property int currentCollectionId: -1
     property string currentFolder: ""
+    // Collection whose "files added one by one" view is on screen, or -1.
+    property int currentSinglesCollectionId: -1
     property bool showingAllRoots: false
     property string favoritesLabel: ""
 
@@ -36,17 +37,26 @@ Rectangle {
     signal addFolderRequested()
     signal addCollectionRequested()
     signal collectionContextMenu(int id, var position)
-    signal folderContextMenu(string path, var position)
-    signal collectionFolderRequested(int collectionId)
+    signal folderContextMenu(string path, bool pinned, var position)
+    signal collectionFolderRequested(int collectionId, string path)
+    // The files that were added to the collection one by one.
+    signal collectionSinglesRequested(int collectionId)
     signal collectionFolderRemoveRequested(int collectionId, string path)
     signal collectionFolderContextMenu(int collectionId, string path, var position)
+    // A favored folder dragged onto another collection.
+    signal collectionFolderMoveRequested(int fromCollectionId, int toCollectionId, string path)
+    signal collectionFolderReorderRequested(int collectionId, int from, int to)
     signal importRequested()
     signal settingsRequested()
     signal pinToggled()
     signal expandRequested()
     signal folderReorderRequested(int from, int to)
-    signal tempFolderSelected(string path)
-    signal tempFolderContextMenu(string path, var position)
+    // The pin button on a folder row saves it to the list or drops it back to
+    // "opened for now".
+    signal folderPinToggled(string path, bool pinned)
+    // A folder dragged onto a collection (from the folder list or Explorer)
+    // is added to it.
+    signal folderToCollectionRequested(string path, int collectionId)
 
     color: Theme.surface
     border.width: 0
@@ -55,30 +65,174 @@ Rectangle {
     signal blankAreaClicked()
 
     // ---- folder drag reordering -----------------------------------------
+    // Row height plus the column spacing.
+    readonly property int folderRowPitch: 36
     property int folderDragIndex: -1
     property int folderDropIndex: -1
     property real folderDragFirstY: 0
+    // Blue line showing where the row will land (in column coordinates).
+    property bool dropLineVisible: false
+    property real dropLineY: 0
+    // Collection highlighted as the target of a folder drag: one of these is
+    // set by an internal drag (from the folder list), the other by the window's
+    // drop area when folders come in from Explorer.
+    property int folderDragOverCollection: -1
+    property int dropTargetCollectionId: -1
 
     function beginFolderDrag(index, rowY) {
         folderDragIndex = index
         folderDropIndex = index
+        folderDragOverCollection = -1
         // All rows move together, so the first row's y is a fixed reference.
-        folderDragFirstY = rowY - index * 34
+        folderDragFirstY = rowY - index * folderRowPitch
+        dropLineVisible = true
+        dropLineY = folderDragFirstY + (index <= folderDragIndex ? index : index + 1) * folderRowPitch
     }
 
-    function updateFolderDrag(index, translationY) {
-        const steps = Math.round(translationY / 34)
-        const target = Math.max(0, Math.min(root.roots.length - 1, index + steps))
-        folderDropIndex = target
+    function updateFolderDrag(index, centerY, translationY) {
+        // A folder dropped on a collection above the list is added to it.
+        const overCollection = collectionIdAt(column.mapToItem(null, 0, centerY + translationY))
+        if (overCollection > 0) {
+            folderDragOverCollection = overCollection
+            folderDropIndex = -1
+            dropLineVisible = false
+            return
+        }
+        folderDragOverCollection = -1
+        // Every row takes part: the list is one order, and the pin only decides
+        // whether the folder comes back after a restart.
+        const steps = Math.round(translationY / folderRowPitch)
+        folderDropIndex = Math.max(0, Math.min(root.folderRows.length - 1, index + steps))
+        dropLineVisible = true
+        dropLineY = folderDragFirstY
+                    + (folderDropIndex <= index ? folderDropIndex : folderDropIndex + 1) * folderRowPitch
     }
 
     function endFolderDrag() {
         const from = folderDragIndex
         const to = folderDropIndex
+        const toCollection = folderDragOverCollection
         folderDragIndex = -1
         folderDropIndex = -1
-        if (from >= 0 && to >= 0 && from !== to)
+        folderDragOverCollection = -1
+        dropLineVisible = false
+        if (from < 0 || from >= root.folderRows.length)
+            return
+        if (toCollection > 0) {
+            root.folderToCollectionRequested(root.folderRows[from].path, toCollection)
+            return
+        }
+        if (to >= 0 && from !== to)
             root.folderReorderRequested(from, to)
+    }
+
+    // ---- favored folder drag between / inside collections ----------------
+    property int folderEntryDragFromCollection: -1
+    property string folderEntryDragPath: ""
+    property point folderEntryDragOrigin: Qt.point(0, 0)
+    property int folderEntryDropCollection: -1
+    // Reordering among the folders of the same collection.
+    property int folderEntryDragIndex: -1
+    property int folderEntryDragCount: 0
+    property real folderEntryDragListTop: 0
+    property int folderEntryDropIndex: -1
+    property bool folderEntryReorderVisible: false
+    property real folderEntryReorderY: 0
+
+    function beginFolderEntryDrag(collectionId, path, origin, index, listTop, count) {
+        folderEntryDragFromCollection = collectionId
+        folderEntryDragPath = path
+        folderEntryDragOrigin = origin
+        folderEntryDragIndex = index
+        folderEntryDragListTop = listTop
+        folderEntryDragCount = count
+        folderEntryDropIndex = index
+        folderEntryDropCollection = -1
+        folderEntryReorderVisible = false
+    }
+
+    function updateFolderEntryDrag(scenePoint) {
+        const target = collectionIdAt(scenePoint)
+        if (target > 0 && target !== folderEntryDragFromCollection) {
+            folderEntryDropCollection = target
+            // The row lands among that collection's folders: show the same
+            // landing line there instead of only highlighting the collection.
+            folderEntryReorderVisible = true
+            folderEntryReorderY = collectionFoldersEndY(target)
+            return
+        }
+        folderEntryDropCollection = -1
+        // The pointer can be anywhere over this collection's own rows, which
+        // collectionIdAt() does not cover (it only matches header rows).
+        const local = column.mapFromItem(null, scenePoint.x, scenePoint.y)
+        const top = folderEntryDragListTop
+        const bottom = top + folderEntryDragCount * 30
+        if (local.y < top - 20 || local.y > bottom + 20) {
+            folderEntryReorderVisible = false
+            return
+        }
+        const reached = Math.round((local.y - top - 15) / 30)
+        folderEntryDropIndex = Math.max(0, Math.min(folderEntryDragCount - 1, reached))
+        folderEntryReorderVisible = true
+        folderEntryReorderY = folderEntryDragListTop
+            + (folderEntryDropIndex <= folderEntryDragIndex
+               ? folderEntryDropIndex : folderEntryDropIndex + 1) * 30
+    }
+
+    function endFolderEntryDrag() {
+        const fromCollection = folderEntryDragFromCollection
+        const toCollection = folderEntryDropCollection
+        const path = folderEntryDragPath
+        const fromIndex = folderEntryDragIndex
+        const toIndex = folderEntryDropIndex
+        const reorder = folderEntryReorderVisible
+        folderEntryDragFromCollection = -1
+        folderEntryDragPath = ""
+        folderEntryDropCollection = -1
+        folderEntryDragIndex = -1
+        folderEntryDropIndex = -1
+        folderEntryReorderVisible = false
+        if (fromCollection <= 0)
+            return
+        if (toCollection > 0 && path.length > 0) {
+            root.collectionFolderMoveRequested(fromCollection, toCollection, path)
+            return
+        }
+        if (reorder && fromIndex >= 0 && toIndex >= 0 && fromIndex !== toIndex)
+            root.collectionFolderReorderRequested(fromCollection, fromIndex, toIndex)
+    }
+
+    // Bottom of a collection in the tree: under its folders, or right under the
+    // header while it is collapsed (or empty).
+    function collectionFoldersEndY(id) {
+        for (let i = 0; i < collectionRepeater.count; ++i) {
+            const entry = collectionRepeater.itemAt(i)
+            if (!entry || !entry.modelData || entry.modelData.id !== id)
+                continue
+            return entry.mapToItem(column, 0, entry.height).y
+        }
+        return 0
+    }
+
+    // Collection whose header row contains the given scene point, -1 otherwise.
+    // Shared by the folder drags and by the window's drop area, which uses it to
+    // tell whether folders dragged in from Explorer are landing on a collection.
+    function collectionIdAt(scenePoint) {
+        // Nothing is droppable while the sidebar is collapsed to its icon rail.
+        if (!full.visible)
+            return -1
+        for (let i = 0; i < collectionRepeater.count; ++i) {
+            const entry = collectionRepeater.itemAt(i)
+            if (!entry || !entry.headerRow)
+                continue
+            // The whole tree row counts, so an expanded collection can be hit
+            // on its folders too.
+            const topLeft = entry.mapToItem(null, 0, 0)
+            if (scenePoint.x >= topLeft.x && scenePoint.x <= topLeft.x + entry.width
+                    && scenePoint.y >= topLeft.y && scenePoint.y <= topLeft.y + entry.height)
+                return entry.modelData.id
+        }
+        return -1
     }
 
     // Icon rail: the sidebar's sections as icons while it is collapsed.
@@ -138,7 +292,9 @@ Rectangle {
     Item {
         id: full
         objectName: "sidebarFull"
-        width: root.fullWidth
+        // The panel fills whatever width the host was given: the sidebar can be
+        // dragged wider, and its rows have to grow with it.
+        width: root.width
         height: root.height
         opacity: root.expanded ? 1 : 0
         visible: opacity > 0
@@ -203,12 +359,15 @@ Rectangle {
             }
 
             Repeater {
+                id: collectionRepeater
                 model: root.collections
                 delegate: Column {
                     id: collectionDelegate
                     required property var modelData
                     width: column.width
                     spacing: 0
+                    // Used to find the collection under a dragged folder row.
+                    readonly property Item headerRow: collectionRow
 
                     // Folders favored as a whole; their media are what the
                     // collection shows, so the sidebar lists them explicitly.
@@ -218,8 +377,21 @@ Rectangle {
                         return FavoritesManager.folders(collectionDelegate.modelData.id)
                     }
                     readonly property var folderEntries: folders()
+                    // Files added to the collection one by one: listed by a
+                    // fixed row of their own instead of a folder entry.
+                    function singleCount() {
+                        root.collections
+                        root.favoritesRevision
+                        return FavoritesManager.singleFileCount(collectionDelegate.modelData.id)
+                    }
+                    readonly property int singleFiles: singleCount()
                     readonly property bool expandable: folderEntries.length > 0
-                    property bool expanded: false
+                                                       || singleFiles > 0
+                    // Comes back the way it was left, per collection.
+                    property bool expanded: AppSettings.isCollectionExpanded(
+                                                collectionDelegate.modelData.id)
+                    onExpandedChanged: AppSettings.setCollectionExpanded(
+                                           collectionDelegate.modelData.id, expanded)
 
                     Rectangle {
                         id: collectionRow
@@ -230,7 +402,11 @@ Rectangle {
                         readonly property bool rowHovered: rowMouse.containsMouse
                         color: (root.favoritesLabel.length > 0 && root.currentCollectionId === collectionDelegate.modelData.id)
                                ? Theme.selection
-                               : (rowHovered ? Theme.hover : "transparent")
+                               : ((root.folderEntryDropCollection === collectionDelegate.modelData.id
+                                   || root.folderDragOverCollection === collectionDelegate.modelData.id
+                                                  || root.dropTargetCollectionId === collectionDelegate.modelData.id)
+                                  ? Theme.selection
+                                  : (rowHovered ? Theme.hover : "transparent"))
 
                         MouseArea {
                             id: rowMouse
@@ -249,7 +425,7 @@ Rectangle {
 
                         Row {
                             anchors.left: parent.left
-                            anchors.leftMargin: collectionDelegate.expandable ? 26 : 8
+                            anchors.leftMargin: 26
                             anchors.right: parent.right
                             anchors.rightMargin: 8
                             anchors.verticalCenter: parent.verticalCenter
@@ -280,11 +456,14 @@ Rectangle {
                             height: 16
                             x: 4
                             anchors.verticalCenter: parent.verticalCenter
-                            visible: collectionDelegate.expandable
+                            // Kept in place for an empty collection so every
+                            // name starts at the same x.
+                            opacity: collectionDelegate.expandable ? 1.0 : 0.45
 
                             Text {
                                 anchors.centerIn: parent
-                                text: collectionDelegate.expanded ? "\uE70D" : "\uE76C"
+                                text: collectionDelegate.expandable && collectionDelegate.expanded
+                                      ? "\uE70D" : "\uE76C"
                                 font.family: Theme.iconFont
                                 font.pixelSize: 10
                                 color: Theme.secondaryText
@@ -293,9 +472,90 @@ Rectangle {
                                 id: twistyMouse
                                 anchors.fill: parent
                                 anchors.margins: -3
+                                enabled: collectionDelegate.expandable
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: collectionDelegate.expanded = !collectionDelegate.expanded
                             }
+                        }
+                    }
+
+                    // Fixed row at the top: the media added to the collection one
+                    // by one. It is not a favored folder, so it cannot be
+                    // dragged, dropped on or sorted; the photo glyph and the
+                    // hairline keep it from reading as one.
+                    Column {
+                        id: singlesBlock
+                        width: collectionDelegate.width
+                        visible: collectionDelegate.expanded
+                                 && collectionDelegate.singleFiles > 0
+
+                        Rectangle {
+                            id: singlesRow
+                            objectName: "collectionSinglesRow"
+                            width: parent.width
+                            height: 30
+                            radius: 4
+                            color: singlesMouse.containsMouse
+                                   || root.currentSinglesCollectionId === collectionDelegate.modelData.id
+                                   ? Theme.hover : "transparent"
+
+                            MouseArea {
+                                id: singlesMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.collectionSinglesRequested(
+                                               collectionDelegate.modelData.id)
+                            }
+
+                            AppToolTip {
+                                objectName: "collectionSinglesTip"
+                                visible: singlesMouse.containsMouse
+                                x: 26
+                                text: "只显示单张加入收藏夹的文件"
+                            }
+
+                            Row {
+                                anchors.left: parent.left
+                                anchors.leftMargin: 26
+                                anchors.right: parent.right
+                                anchors.rightMargin: 8
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 6
+
+                                Text {
+                                    text: "\uE91B"
+                                    font.family: Theme.iconFont
+                                    font.pixelSize: 12
+                                    color: Theme.secondaryText
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+                                Text {
+                                    width: parent.width - 26 - countText.implicitWidth
+                                    text: "单张收藏"
+                                    color: Theme.text
+                                    font.pixelSize: 12
+                                    elide: Text.ElideRight
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+                                Text {
+                                    id: countText
+                                    objectName: "collectionSinglesCount"
+                                    text: collectionDelegate.singleFiles
+                                    color: Theme.secondaryText
+                                    font.pixelSize: 11
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+                            }
+                        }
+
+                        // Divider between the fixed row and the folders below it.
+                        Rectangle {
+                            width: parent.width - 34
+                            x: 26
+                            height: 1
+                            visible: collectionDelegate.folderEntries.length > 0
+                            color: Theme.border
                         }
                     }
 
@@ -304,6 +564,7 @@ Rectangle {
                         delegate: Rectangle {
                             id: folderRowItem
                             required property var modelData
+                            required property int index
                             objectName: "collectionFolderRowItem"
                             width: collectionDelegate.width
                             height: 30
@@ -319,7 +580,44 @@ Rectangle {
                             readonly property bool overRemoveButton: folderRowMouse.containsMouse
                                 && folderRowMouse.mouseX >= removeButton.x
                                 && folderRowMouse.mouseX <= removeButton.x + removeButton.width
-                            color: rowHovered ? Theme.hover : "transparent"
+                            color: rowHovered || root.currentFolder === modelData.path
+                                   ? Theme.hover : "transparent"
+
+                            // Dropping it on another collection moves it there,
+                            // exclusions included.
+                            transform: Translate {
+                                y: (root.folderEntryDragPath === folderRowItem.modelData.path
+                                    && root.folderEntryDragFromCollection === collectionDelegate.modelData.id)
+                                   ? folderEntryDrag.activeTranslation.y : 0
+                            }
+
+                            DragHandler {
+                                id: folderEntryDrag
+                                xAxis.enabled: false
+                                target: null
+                                onActiveChanged: {
+                                    if (active)
+                                        root.beginFolderEntryDrag(
+                                            collectionDelegate.modelData.id,
+                                            folderRowItem.modelData.path,
+                                            folderRowItem.mapToItem(null,
+                                                                    folderRowItem.width / 2,
+                                                                    folderRowItem.height / 2),
+                                            folderRowItem.index,
+                                            collectionDelegate.y + folderRowItem.y
+                                                - folderRowItem.index * 30,
+                                            collectionDelegate.folderEntries.length)
+                                    else
+                                        root.endFolderEntryDrag()
+                                }
+                                onActiveTranslationChanged: {
+                                    if (active)
+                                        root.updateFolderEntryDrag(
+                                            Qt.point(root.folderEntryDragOrigin.x,
+                                                     root.folderEntryDragOrigin.y
+                                                     + activeTranslation.y))
+                                }
+                            }
 
                             MouseArea {
                                 id: folderRowMouse
@@ -334,7 +632,8 @@ Rectangle {
                                             collectionDelegate.modelData.id, modelData.path,
                                             mapToItem(null, mouse.x, mouse.y))
                                     else
-                                        root.collectionFolderRequested(collectionDelegate.modelData.id)
+                                        root.collectionFolderRequested(
+                                            collectionDelegate.modelData.id, modelData.path)
                                 }
                             }
 
@@ -396,6 +695,8 @@ Rectangle {
                             }
                         }
                     }
+
+
                 }
             }
 
@@ -520,8 +821,11 @@ Rectangle {
                 }
             }
 
+            // One list: the saved folders first, then the ones that were only
+            // opened for now. The pin on each row decides which it is.
             Repeater {
-                model: root.roots
+                id: rootsRepeater
+                model: root.folderRows
                 delegate: Rectangle {
                     id: folderRow
                     required property int index
@@ -533,7 +837,8 @@ Rectangle {
                     z: rowDrag.active ? 2 : 0
                     color: (root.currentFolder === modelData.path)
                            ? Theme.selection
-                           : (folderMouse.containsMouse || rowDrag.active ? Theme.hover : "transparent")
+                           : ((folderMouse.containsMouse || rowDrag.active)
+                              ? Theme.hover : "transparent")
                     opacity: modelData.exists ? 1.0 : 0.5
 
                     // Follows the pointer without touching the column layout.
@@ -543,7 +848,8 @@ Rectangle {
 
                     // Dragging a row reorders the folder list. The rows are all
                     // the same height, so the target index is a simple distance
-                    // / row-height calculation.
+                    // / row-height calculation. Any row can be moved, saved or
+                    // not.
                     DragHandler {
                         id: rowDrag
                         xAxis.enabled: false
@@ -556,15 +862,17 @@ Rectangle {
                         }
                         onActiveTranslationChanged: {
                             if (active)
-                                root.updateFolderDrag(folderRow.index, activeTranslation.y)
+                                root.updateFolderDrag(folderRow.index,
+                                                      folderRow.y + folderRow.height / 2,
+                                                      activeTranslation.y)
                         }
                     }
 
                     Row {
                         anchors.left: parent.left
                         anchors.leftMargin: 8
-                        anchors.right: parent.right
-                        anchors.rightMargin: 8
+                        anchors.right: folderPin.left
+                        anchors.rightMargin: 4
                         anchors.verticalCenter: parent.verticalCenter
                         spacing: 8
 
@@ -593,17 +901,86 @@ Rectangle {
                         acceptedButtons: Qt.LeftButton | Qt.RightButton
                         onClicked: function(mouse) {
                             if (mouse.button === Qt.RightButton)
-                                root.folderContextMenu(modelData.path, mapToItem(null, mouse.x, mouse.y))
+                                root.folderContextMenu(modelData.path, modelData.pinned,
+                                                       mapToItem(null, mouse.x, mouse.y))
                             else
                                 root.folderSelected(modelData.path)
                         }
                     }
 
-                    // Hidden while the row is being dragged around.
+                    // Hidden while the row is being dragged around. Over the pin
+                    // the row's own hover is gone (the pin takes it), so the tip
+                    // makes room for the pin's tip by itself.
                     FolderPathTip {
                         objectName: "sidebarFolderPathTip"
                         visible: folderMouse.containsMouse && !rowDrag.active
                         folderPath: modelData.path
+                    }
+
+                    // The pin says whether the folder is saved in the list, and
+                    // what a click would do: a filled pin means saved, and while
+                    // the pointer is on it a slash crosses it out (clicking
+                    // removes it). A folder that was only opened for now shows no
+                    // pin until its row is hovered, then an outline pin offers to
+                    // save it. The glyph alone, no button background.
+                    Item {
+                        id: folderPin
+                        objectName: "folderPinButton_" + folderRow.index
+                        readonly property bool pinned: folderRow.modelData.pinned
+                        // The pin takes the hover itself, so it keeps showing
+                        // while the pointer is on it.
+                        readonly property bool hovering: pinMouse.containsMouse
+                        // Filled pin = saved; outline pin = only opened for now.
+                        readonly property string glyph: pinned ? "\uE840" : "\uE718"
+                        signal clicked()
+                        onClicked: root.folderPinToggled(folderRow.modelData.path,
+                                                         !folderRow.modelData.pinned)
+
+                        width: 26
+                        anchors.top: parent.top
+                        anchors.bottom: parent.bottom
+                        anchors.right: parent.right
+                        anchors.rightMargin: 2
+                        visible: pinned || folderMouse.containsMouse || hovering
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: folderPin.glyph
+                            font.family: Theme.iconFont
+                            font.pixelSize: 13
+                            color: folderPin.pinned && !folderPin.hovering ? Theme.accent
+                                                                           : Theme.secondaryText
+                        }
+
+                        // Struck through while hovering a saved folder: the pin
+                        // is there, a click takes it away. The pin leans to the
+                        // upper right, so the line crosses it the other way
+                        // (top-left to bottom-right).
+                        Rectangle {
+                            objectName: "folderPinStrike"
+                            anchors.centerIn: parent
+                            visible: folderPin.pinned && folderPin.hovering
+                            width: 16
+                            height: 1.4
+                            radius: 0.7
+                            color: Theme.secondaryText
+                            rotation: 45
+                        }
+
+                        MouseArea {
+                            id: pinMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: folderPin.clicked()
+                        }
+                    }
+
+                    AppToolTip {
+                        objectName: "folderPinTip"
+                        visible: folderPin.hovering
+                        x: Math.round(folderPin.x + (folderPin.width - implicitWidth) / 2)
+                        text: folderRow.modelData.pinned ? "取消固定" : "固定到文件夹列表"
                     }
                 }
             }
@@ -618,90 +995,23 @@ Rectangle {
                 radius: 1
                 color: Theme.accent
                 z: 10
-                visible: root.folderDragIndex >= 0 && root.folderDropIndex >= 0
-                y: column.y + root.folderDragFirstY
-                   + (root.folderDropIndex <= root.folderDragIndex
-                      ? root.folderDropIndex : root.folderDropIndex + 1) * 34 - 1
+                visible: root.dropLineVisible
+                y: column.y + root.dropLineY - 1
             }
 
-            // Folders opened from outside (Explorer, command line) that are not
-            // saved in the list above; they disappear with the app.
-            Item {
-                width: parent.width
-                height: root.tempRoots.length > 0 ? 40 : 0
-                visible: root.tempRoots.length > 0
-                Text {
-                    anchors.left: parent.left
-                    anchors.leftMargin: 8
-                    anchors.bottom: parent.bottom
-                    anchors.bottomMargin: 8
-                    text: "临时文件夹"
-                    color: Theme.secondaryText
-                    font.pixelSize: 12
-                    font.bold: true
-                }
-            }
-
-            Repeater {
-                model: root.tempRoots
-                delegate: Rectangle {
-                    required property int index
-                    required property var modelData
-                    objectName: "tempFolderRow_" + index
-                    width: column.width
-                    height: 34
-                    radius: 4
-                    color: (root.currentFolder === modelData.path)
-                           ? Theme.selection
-                           : (tempMouse.containsMouse ? Theme.hover : "transparent")
-                    opacity: modelData.exists ? 1.0 : 0.5
-
-                    Row {
-                        anchors.left: parent.left
-                        anchors.leftMargin: 8
-                        anchors.right: parent.right
-                        anchors.rightMargin: 8
-                        anchors.verticalCenter: parent.verticalCenter
-                        spacing: 8
-
-                        Text {
-                            text: "\uE8B7"
-                            font.family: Theme.iconFont
-                            font.pixelSize: 13
-                            color: Theme.accent
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                        Text {
-                            width: parent.width - 30
-                            text: modelData.name
-                            color: Theme.text
-                            font.pixelSize: 13
-                            elide: Text.ElideRight
-                            anchors.verticalCenter: parent.verticalCenter
-                        }
-                    }
-
-                    MouseArea {
-                        id: tempMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        acceptedButtons: Qt.LeftButton | Qt.RightButton
-                        onClicked: function(mouse) {
-                            if (mouse.button === Qt.RightButton)
-                                root.tempFolderContextMenu(modelData.path,
-                                                           mapToItem(null, mouse.x, mouse.y))
-                            else
-                                root.tempFolderSelected(modelData.path)
-                        }
-                    }
-
-                    FolderPathTip {
-                        objectName: "tempFolderPathTip"
-                        visible: tempMouse.containsMouse
-                        folderPath: modelData.path
-                    }
-                }
+            // Where a favored folder lands while it is dragged inside its
+            // collection (or into another one, which highlights that row).
+            Rectangle {
+                parent: flick.contentItem
+                objectName: "collectionFolderDropIndicator"
+                x: 0
+                width: column.width
+                height: 2
+                radius: 1
+                color: Theme.accent
+                z: 10
+                visible: root.folderEntryReorderVisible
+                y: column.y + root.folderEntryReorderY - 1
             }
         }
     }

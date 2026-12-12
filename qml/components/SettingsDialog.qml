@@ -22,6 +22,15 @@ Dialog {
     property int currentTab: 0
     property var selectedSuffixes: []
     property string associationStatus: ""
+    property string indexSizeText: ""
+    property string indexStatus: ""
+    property bool confirmClearIndex: false
+
+    function refreshIndexSize() {
+        const bytes = MediaIndex.sizeOnDisk()
+        indexSizeText = bytes >= 1024 * 1024 ? (bytes / 1024 / 1024).toFixed(1) + " MB"
+                                             : Math.ceil(bytes / 1024) + " KB"
+    }
 
     readonly property var tabs: [
         { key: "appearance", label: "外观", glyph: "\uE790" },
@@ -61,20 +70,69 @@ Dialog {
         root.selectedSuffixes = set
     }
 
+    function groupState(suffixes) {
+        const count = suffixes.filter(function(suffix) { return root.isSelected(suffix) }).length
+        return count === suffixes.length ? Qt.Checked : count > 0 ? Qt.PartiallyChecked : Qt.Unchecked
+    }
+
     function applyAssociation() {
+        if (root.selectedSuffixes.length === 0) {
+            if (!FileAssociation.unregisterAll()) {
+                root.associationStatus = FileAssociation.lastError
+                return false
+            }
+            root.associationStatus = "已移除 Glance 的文件关联"
+            root.refreshAssociation()
+            return true
+        }
         const all = FileAssociation.imageSuffixes().concat(FileAssociation.videoSuffixes())
         const remove = all.filter(function(suffix) {
             return root.selectedSuffixes.indexOf(suffix) < 0
         })
-        if (remove.length > 0)
-            FileAssociation.unregisterExtensions(remove)
+        if (remove.length > 0 && FileAssociation.unregisterExtensions(remove) < 0) {
+            root.associationStatus = FileAssociation.lastError
+            return false
+        }
         const count = FileAssociation.registerExtensions(root.selectedSuffixes)
-        root.associationStatus = count > 0 ? "已注册 " + count + " 种格式"
-                                           : "未选择任何格式"
+        if (count < 0) {
+            root.associationStatus = FileAssociation.lastError
+            return false
+        }
+        root.associationStatus = "已保存 " + count + " 种格式；默认打开方式以 Windows 设置为准"
         root.refreshAssociation()
+        return true
     }
 
-    onOpened: refreshAssociation()
+    component AssociationButton: Button {
+        id: control
+        property bool primary: false
+        implicitHeight: 36
+        horizontalPadding: 16
+        background: Rectangle {
+            radius: Theme.radius
+            color: !control.enabled ? Theme.elevated
+                  : control.down ? Theme.pressed
+                  : control.primary ? Theme.accent
+                  : control.hovered ? Theme.hover : Theme.elevated
+            border.width: 1
+            border.color: control.visualFocus ? Theme.accent : Theme.border
+        }
+        contentItem: Text {
+            text: control.text
+            font.pixelSize: 13
+            color: !control.enabled ? Theme.secondaryText
+                  : control.primary && !control.down ? Theme.accentText : Theme.text
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+        }
+    }
+
+    onOpened: {
+        refreshAssociation()
+        refreshIndexSize()
+        indexStatus = ""
+        confirmClearIndex = false
+    }
 
     background: FrostedPanel {
         radius: 12
@@ -191,6 +249,7 @@ Dialog {
 
                 Flickable {
                     id: flick
+                    visible: root.currentTab !== 3
                     anchors.fill: parent
                     anchors.margins: 16
                     anchors.topMargin: 46
@@ -496,135 +555,6 @@ Dialog {
 
                         Column {
                             width: parent.width
-                            spacing: 4
-                            visible: root.currentTab === 3
-
-                            Text {
-                                text: "文件关联"
-                                color: Theme.text
-                                font.pixelSize: 15
-                                font.bold: true
-                                bottomPadding: 2
-                            }
-
-                            Text {
-                                width: parent.width
-                                text: "Glance 是免安装程序。勾选要关联的格式后点击「注册所选格式」，"
-                                      + "再在 Windows「默认应用」中把 Glance 设为默认打开方式。"
-                                color: Theme.secondaryText
-                                font.pixelSize: 12
-                                wrapMode: Text.WordWrap
-                                bottomPadding: 6
-                            }
-
-                            RowLayout {
-                                width: parent.width
-                                spacing: 8
-                                Button {
-                                    objectName: "selectAllImages"
-                                    text: "全选图片"
-                                    onClicked: root.setGroup(FileAssociation.imageSuffixes(), true)
-                                }
-                                Button {
-                                    objectName: "clearAllImages"
-                                    text: "清除图片"
-                                    onClicked: root.setGroup(FileAssociation.imageSuffixes(), false)
-                                }
-                                Button {
-                                    objectName: "selectAllVideos"
-                                    text: "全选视频"
-                                    onClicked: root.setGroup(FileAssociation.videoSuffixes(), true)
-                                }
-                                Button {
-                                    objectName: "clearAllVideos"
-                                    text: "清除视频"
-                                    onClicked: root.setGroup(FileAssociation.videoSuffixes(), false)
-                                }
-                            }
-
-                            Text {
-                                text: "图片格式"
-                                color: Theme.secondaryText
-                                font.pixelSize: 12
-                                font.bold: true
-                                topPadding: 8
-                            }
-                            Grid {
-                                width: parent.width
-                                columns: 5
-                                spacing: 2
-                                Repeater {
-                                    model: FileAssociation.imageSuffixes()
-                                    CheckBox {
-                                        required property string modelData
-                                        objectName: "assocCheck_" + modelData
-                                        text: "." + modelData
-                                        font.pixelSize: 12
-                                        checked: root.isSelected(modelData)
-                                        onToggled: root.setFormat(modelData, checked)
-                                    }
-                                }
-                            }
-
-                            Text {
-                                text: "视频格式"
-                                color: Theme.secondaryText
-                                font.pixelSize: 12
-                                font.bold: true
-                                topPadding: 8
-                            }
-                            Grid {
-                                width: parent.width
-                                columns: 5
-                                spacing: 2
-                                Repeater {
-                                    model: FileAssociation.videoSuffixes()
-                                    CheckBox {
-                                        required property string modelData
-                                        objectName: "assocCheck_" + modelData
-                                        text: "." + modelData
-                                        font.pixelSize: 12
-                                        checked: root.isSelected(modelData)
-                                        onToggled: root.setFormat(modelData, checked)
-                                    }
-                                }
-                            }
-
-                            Item { width: 1; height: 8 }
-
-                            RowLayout {
-                                width: parent.width
-                                spacing: 8
-                                Button {
-                                    objectName: "registerSelectedButton"
-                                    text: "注册所选格式"
-                                    onClicked: root.applyAssociation()
-                                }
-                                Button {
-                                    text: "打开默认应用设置"
-                                    onClicked: FileAssociation.openDefaultAppsSettings()
-                                }
-                                Button {
-                                    text: "取消全部关联"
-                                    onClicked: {
-                                        FileAssociation.unregisterAll()
-                                        root.associationStatus = "已移除 Glance 的文件关联"
-                                        root.refreshAssociation()
-                                    }
-                                }
-                            }
-
-                            Text {
-                                visible: root.associationStatus.length > 0
-                                text: root.associationStatus
-                                color: Theme.secondaryText
-                                font.pixelSize: 12
-                                topPadding: 6
-                            }
-                        }
-
-                        Column {
-                            width: parent.width
                             spacing: 6
                             visible: root.currentTab === 4
 
@@ -643,6 +573,57 @@ Dialog {
                                 color: Theme.secondaryText
                                 font.pixelSize: 12
                                 wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                            }
+
+                            Item { width: 1; height: 6 }
+
+                            Text {
+                                objectName: "indexInfo"
+                                width: parent.width
+                                text: "文件夹索引记录了打开过的文件夹内容和图片尺寸，再次打开大文件夹时可以立即显示。"
+                                      + "90 天未打开的文件夹会自动从索引中移除。当前占用 "
+                                      + root.indexSizeText
+                                color: Theme.secondaryText
+                                font.pixelSize: 12
+                                wrapMode: Text.Wrap
+                            }
+
+                            RowLayout {
+                                spacing: 8
+                                Button {
+                                    objectName: "clearIndexButton"
+                                    visible: !root.confirmClearIndex
+                                    text: "清除索引"
+                                    onClicked: root.confirmClearIndex = true
+                                }
+                                Text {
+                                    visible: root.confirmClearIndex
+                                    text: "清除后文件夹需要重新读取，确定吗？"
+                                    color: Theme.text
+                                    font.pixelSize: 12
+                                }
+                                Button {
+                                    objectName: "confirmClearIndexButton"
+                                    visible: root.confirmClearIndex
+                                    text: "清除"
+                                    onClicked: {
+                                        root.confirmClearIndex = false
+                                        MediaIndex.clear()
+                                        root.refreshIndexSize()
+                                        root.indexStatus = "索引已清除"
+                                    }
+                                }
+                                Button {
+                                    visible: root.confirmClearIndex
+                                    text: "取消"
+                                    onClicked: root.confirmClearIndex = false
+                                }
+                                Text {
+                                    visible: !root.confirmClearIndex && root.indexStatus.length > 0
+                                    text: root.indexStatus
+                                    color: Theme.secondaryText
+                                    font.pixelSize: 12
+                                }
                             }
 
                             Item { width: 1; height: 12 }
@@ -691,6 +672,124 @@ Dialog {
                         }
 
                         Item { width: 1; height: 16 }
+                    }
+                }
+
+                ColumnLayout {
+                    visible: root.currentTab === 3
+                    anchors.fill: parent
+                    anchors.margins: 16
+                    anchors.topMargin: 46
+                    spacing: 10
+
+                    Text {
+                        text: "文件关联"
+                        color: Theme.text
+                        font.pixelSize: 15
+                        font.bold: true
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: "选择 Glance 可打开的格式。「保存关联」更新打开方式列表；"
+                              + "「设为默认应用」保存后前往 Windows 确认。"
+                        color: Theme.secondaryText
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+                    Flickable {
+                        id: associationFormats
+                        objectName: "associationFormats"
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        contentHeight: formatGroups.implicitHeight
+                        boundsBehavior: Flickable.StopAtBounds
+                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                        Column {
+                            id: formatGroups
+                            width: associationFormats.width - 12
+                            spacing: 10
+                            Repeater {
+                                model: [
+                                    { label: "图片格式", key: "Images", suffixes: FileAssociation.imageSuffixes() },
+                                    { label: "视频格式", key: "Videos", suffixes: FileAssociation.videoSuffixes() }
+                                ]
+                                Column {
+                                    required property var modelData
+                                    width: formatGroups.width
+                                    CheckBox {
+                                        objectName: "selectAll" + modelData.key
+                                        text: modelData.label + "（全选）"
+                                        font.pixelSize: 13
+                                        font.bold: true
+                                        tristate: true
+                                        checkState: root.groupState(modelData.suffixes)
+                                        nextCheckState: function() {
+                                            return checkState === Qt.Checked ? Qt.Unchecked : Qt.Checked
+                                        }
+                                        onClicked: root.setGroup(modelData.suffixes, checkState === Qt.Checked)
+                                    }
+                                    Grid {
+                                        width: parent.width
+                                        columns: 5
+                                        spacing: 2
+                                        Repeater {
+                                            model: modelData.suffixes
+                                            CheckBox {
+                                                required property string modelData
+                                                objectName: "assocCheck_" + modelData
+                                                width: (formatGroups.width - 8) / 5
+                                                text: "." + modelData
+                                                font.pixelSize: 12
+                                                checked: root.isSelected(modelData)
+                                                onToggled: root.setFormat(modelData, checked)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        Layout.fillWidth: true
+                        height: 1
+                        color: Theme.border
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: root.associationStatus || "取消勾选后保存即可移除关联；全部取消可移除全部关联。"
+                        color: Theme.secondaryText
+                        font.pixelSize: 12
+                        wrapMode: Text.WordWrap
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Text {
+                            Layout.fillWidth: true
+                            text: "已选择 " + root.selectedSuffixes.length + " 种"
+                            color: Theme.secondaryText
+                            font.pixelSize: 12
+                        }
+                        AssociationButton {
+                            objectName: "registerSelectedButton"
+                            text: "保存关联"
+                            onClicked: root.applyAssociation()
+                        }
+                        AssociationButton {
+                            objectName: "defaultAssociationButton"
+                            text: "设为默认应用"
+                            primary: true
+                            enabled: root.selectedSuffixes.length > 0
+                            onClicked: {
+                                if (root.applyAssociation()) {
+                                    if (!FileAssociation.openDefaultAppsSettings())
+                                        root.associationStatus = FileAssociation.lastError
+                                    else
+                                        root.associationStatus = "请在 Windows 中确认默认应用；旧系统可能需要逐项设置"
+                                }
+                            }
+                        }
                     }
                 }
             }

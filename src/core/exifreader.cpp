@@ -78,7 +78,7 @@ QSize ExifReader::orientedSize(const QString &path, bool video) const
 {
     const QFileInfo info(path);
     QSize size;
-    if (DimensionStore::instance()->lookup(path, info.lastModified(), &size) && size.isValid())
+    if (DimensionStore::instance()->lookup(path, info.lastModified(), &size) && !size.isEmpty())
         return size;
     if (video)
         return DimensionStore::probe(path, true);

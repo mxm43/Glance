@@ -5,7 +5,36 @@
 #include <QFileInfo>
 #include <QStandardPaths>
 
+#include <windows.h>
+
 namespace pv {
+
+QByteArray naturalSortKey(const QString &name)
+{
+    if (name.isEmpty())
+        return QByteArray();
+    const DWORD flags = LCMAP_SORTKEY | LINGUISTIC_IGNORECASE | SORT_DIGITSASNUMBERS;
+    const auto *text = reinterpret_cast<LPCWSTR>(name.utf16());
+    const int length = int(name.size());
+    QByteArray key(length * 4 + 32, Qt::Uninitialized);
+    int written = LCMapStringEx(LOCALE_NAME_USER_DEFAULT, flags, text, length,
+                                reinterpret_cast<LPWSTR>(key.data()), int(key.size()), nullptr,
+                                nullptr, 0);
+    if (written == 0) {
+        const int needed = LCMapStringEx(LOCALE_NAME_USER_DEFAULT, flags, text, length, nullptr,
+                                         0, nullptr, nullptr, 0);
+        if (needed <= 0)
+            return name.toLower().toUtf8();
+        key.resize(needed);
+        written = LCMapStringEx(LOCALE_NAME_USER_DEFAULT, flags, text, length,
+                                reinterpret_cast<LPWSTR>(key.data()), int(key.size()), nullptr,
+                                nullptr, 0);
+        if (written == 0)
+            return name.toLower().toUtf8();
+    }
+    key.resize(written);
+    return key;
+}
 
 bool isPortable()
 {

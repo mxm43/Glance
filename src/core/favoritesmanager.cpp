@@ -4,7 +4,9 @@
 #include "dimensionstore.h"
 #include "formatregistry.h"
 #include "justifiedlayout.h"
+#include "mediaindex.h"
 #include "mediascanner.h"
+#include "systemimageurl.h"
 #include "platformutils.h"
 #include "thumbnailprovider.h"
 
@@ -20,9 +22,13 @@
 #include <QSqlError>
 #include <QSqlQuery>
 #include <QStandardPaths>
+#include <QTimer>
 #include <QUrl>
 #include <QVariant>
 #include <QtQml/qqmlengine.h>
+
+#include <algorithm>
+#include <cstring>
 
 namespace pv {
 
@@ -237,6 +243,18 @@ int FavoritesManager::itemCount(int collectionId) const
     return query.value(0).toInt();
 }
 
+int FavoritesManager::singleFileCount(int collectionId) const
+{
+    QSqlQuery query(QSqlDatabase::database(m_connectionName));
+    query.prepare(QStringLiteral(
+        "SELECT COUNT(*) FROM items WHERE collection_id = ? AND kind = 'file' AND state = ?"));
+    query.addBindValue(collectionId);
+    query.addBindValue(kIncluded);
+    if (!query.exec() || !query.next())
+        return 0;
+    return query.value(0).toInt();
+}
+
 bool FavoritesManager::addPaths(int collectionId, const QStringList &paths)
 {
     if (collectionId <= 0 || paths.isEmpty())
@@ -293,6 +311,19 @@ bool FavoritesManager::addPaths(int collectionId, const QStringList &paths)
         emit collectionsChanged();
     }
     return changed;
+}
+
+bool FavoritesManager::addDroppedUrls(int collectionId, const QList<QUrl> &urls)
+{
+    QStringList paths;
+    for (const QUrl &url : urls) {
+        if (!url.isLocalFile())
+            continue;
+        const QFileInfo info(url.toLocalFile());
+        if (info.exists())
+            paths.append(info.absoluteFilePath());
+    }
+    return addPaths(collectionId, paths);
 }
 
 bool FavoritesManager::removeItem(int itemId)
@@ -561,6 +592,248 @@ bool FavoritesManager::removeFolderEntry(int collectionId, const QString &path)
     return true;
 }
 
+bool FavoritesManager::moveFolderEntry(int fromCollectionId, int toCollectionId,
+                                       const QString &path)
+{
+    return transferFolderEntry(fromCollectionId, toCollectionId, path, true);
+}
+
+bool FavoritesManager::copyFolderEntry(int fromCollectionId, int toCollectionId,
+                                       const QString &path)
+{
+    return transferFolderEntry(fromCollectionId, toCollectionId, path, false);
+}
+
+bool FavoritesManager::transferFolderEntry(int fromCollectionId, int toCollectionId,
+                                          const QString &path, bool move)
+{
+    const QString clean = cleanAbsolute(path);
+    if (fromCollectionId <= 0 || toCollectionId <= 0 || fromCollectionId == toCollectionId
+        || clean.isEmpty())
+        return false;
+
+    QSqlDatabase db = QSqlDatabase::database(m_connectionName);
+    if (!db.isOpen())
+        return false;
+
+    QSqlQuery folder(db);
+    folder.prepare(QStringLiteral(
+        "SELECT note FROM items WHERE collection_id = ? AND kind = 'folder' AND path = ?"));
+    folder.addBindValue(fromCollectionId);
+    folder.addBindValue(clean);
+    if (!folder.exec() || !folder.next())
+        return false;
+    const QString folderNote = folder.value(0).toString();
+
+    // The files hidden from this folder only exist because of it, so they follow
+    // it to the other collection.
+    struct Hidden
+    {
+        int id = 0;
+        QString path;
+        QString note;
+    };
+    QList<Hidden> hidden;
+    QSqlQuery hiddenQuery(db);
+    hiddenQuery.prepare(QStringLiteral(
+        "SELECT id, path, note FROM items WHERE collection_id = ? AND kind = 'file' "
+        "AND state = ? ORDER BY id ASC"));
+    hiddenQuery.addBindValue(fromCollectionId);
+    hiddenQuery.addBindValue(kExcluded);
+    if (hiddenQuery.exec()) {
+        while (hiddenQuery.next()) {
+            if (isInside(hiddenQuery.value(1).toString(), clean))
+                hidden.append({ hiddenQuery.value(0).toInt(),
+                                hiddenQuery.value(1).toString(),
+                                hiddenQuery.value(2).toString() });
+        }
+    }
+
+    db.transaction();
+
+    QSqlQuery insertFolder(db);
+    insertFolder.prepare(QStringLiteral(
+        "INSERT OR IGNORE INTO items (collection_id, kind, path, note, state, added_at) "
+        "VALUES (?, 'folder', ?, ?, ?, ?)"));
+    insertFolder.addBindValue(toCollectionId);
+    insertFolder.addBindValue(clean);
+    insertFolder.addBindValue(folderNote);
+    insertFolder.addBindValue(kIncluded);
+    insertFolder.addBindValue(nowIso());
+    if (!insertFolder.exec()) {
+        db.rollback();
+        return false;
+    }
+
+    QSqlQuery insertHidden(db);
+    insertHidden.prepare(QStringLiteral(
+        "INSERT OR IGNORE INTO items (collection_id, kind, path, note, state, added_at) "
+        "VALUES (?, 'file', ?, ?, ?, ?)"));
+    for (const Hidden &entry : std::as_const(hidden)) {
+        insertHidden.addBindValue(toCollectionId);
+        insertHidden.addBindValue(entry.path);
+        insertHidden.addBindValue(entry.note);
+        insertHidden.addBindValue(kExcluded);
+        insertHidden.addBindValue(nowIso());
+        if (!insertHidden.exec()) {
+            // Never drop the source rules when they could not be written.
+            db.rollback();
+            return false;
+        }
+    }
+
+    if (move) {
+        QSqlQuery dropFolder(db);
+        dropFolder.prepare(QStringLiteral(
+            "DELETE FROM items WHERE collection_id = ? AND kind = 'folder' AND path = ?"));
+        dropFolder.addBindValue(fromCollectionId);
+        dropFolder.addBindValue(clean);
+        dropFolder.exec();
+
+        QSqlQuery dropHidden(db);
+        dropHidden.prepare(QStringLiteral("DELETE FROM items WHERE id = ?"));
+        for (const Hidden &entry : std::as_const(hidden)) {
+            dropHidden.addBindValue(entry.id);
+            dropHidden.exec();
+        }
+    }
+    db.commit();
+
+    emit itemsChanged(toCollectionId);
+    if (move)
+        emit itemsChanged(fromCollectionId);
+    emit collectionsChanged();
+    return true;
+}
+
+bool FavoritesManager::moveFolderOrder(int collectionId, int from, int to)
+{
+    if (collectionId <= 0 || from < 0 || to < 0 || from == to)
+        return false;
+
+    QSqlDatabase db = QSqlDatabase::database(m_connectionName);
+    if (!db.isOpen())
+        return false;
+
+    struct Folder
+    {
+        QString path;
+        QString note;
+        QString addedAt;
+    };
+    QList<Folder> folders;
+    QSqlQuery query(db);
+    query.prepare(QStringLiteral(
+        "SELECT path, note, added_at FROM items WHERE collection_id = ? AND kind = 'folder' "
+        "ORDER BY id ASC"));
+    query.addBindValue(collectionId);
+    if (!query.exec())
+        return false;
+    while (query.next())
+        folders.append({ query.value(0).toString(), query.value(1).toString(),
+                         query.value(2).toString() });
+
+    if (from >= folders.size() || to >= folders.size())
+        return false;
+    folders.move(from, to);
+
+    db.transaction();
+    // The list is ordered by row id, so reordering means writing the rows again
+    // in the new order. Hidden files belong to their folder by path, not id, and
+    // are left alone.
+    QSqlQuery remove(db);
+    remove.prepare(QStringLiteral(
+        "DELETE FROM items WHERE collection_id = ? AND kind = 'folder'"));
+    remove.addBindValue(collectionId);
+    if (!remove.exec()) {
+        db.rollback();
+        return false;
+    }
+
+    QSqlQuery insert(db);
+    insert.prepare(QStringLiteral(
+        "INSERT INTO items (collection_id, kind, path, note, state, added_at) "
+        "VALUES (?, 'folder', ?, ?, ?, ?)"));
+    for (const Folder &folder : std::as_const(folders)) {
+        insert.addBindValue(collectionId);
+        insert.addBindValue(folder.path);
+        insert.addBindValue(folder.note);
+        insert.addBindValue(kIncluded);
+        insert.addBindValue(folder.addedAt);
+        if (!insert.exec()) {
+            db.rollback();
+            return false;
+        }
+    }
+    db.commit();
+
+    emit itemsChanged(collectionId);
+    emit collectionsChanged();
+    return true;
+}
+
+int FavoritesManager::duplicateCollection(int id, const QString &name)
+{
+    if (id <= 0)
+        return -1;
+
+    QSqlDatabase db = QSqlDatabase::database(m_connectionName);
+    if (!db.isOpen())
+        return -1;
+
+    QString newName = name.trimmed();
+    if (newName.isEmpty())
+        newName = QStringLiteral("收藏夹副本");
+
+    struct Row
+    {
+        QString kind;
+        QString path;
+        QString note;
+        int state = kIncluded;
+        QString addedAt;
+    };
+    QList<Row> rows;
+    QSqlQuery source(db);
+    source.prepare(QStringLiteral(
+        "SELECT kind, path, note, state, added_at FROM items WHERE collection_id = ? "
+        "ORDER BY id ASC"));
+    source.addBindValue(id);
+    if (source.exec()) {
+        while (source.next())
+            rows.append({ source.value(0).toString(), source.value(1).toString(),
+                          source.value(2).toString(), source.value(3).toInt(),
+                          source.value(4).toString() });
+    }
+
+    db.transaction();
+    const int newId = createCollectionInternal(newName);
+    if (newId <= 0) {
+        db.rollback();
+        return -1;
+    }
+
+    // Same kind/state/note per entry, so folder exclusions keep working.
+    QSqlQuery insert(db);
+    insert.prepare(QStringLiteral(
+        "INSERT OR IGNORE INTO items (collection_id, kind, path, note, state, added_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)"));
+    for (const Row &row : std::as_const(rows)) {
+        insert.addBindValue(newId);
+        insert.addBindValue(row.kind);
+        insert.addBindValue(row.path);
+        insert.addBindValue(row.note);
+        insert.addBindValue(row.state);
+        insert.addBindValue(row.addedAt);
+        insert.exec();
+    }
+    db.commit();
+
+    emit collectionsChanged();
+    emit itemsChanged(newId);
+    return newId;
+}
+
 QString FavoritesManager::suggestedExportName(int collectionId) const
 {
     QString name;
@@ -771,22 +1044,26 @@ FavoritesItemModel::FavoritesItemModel(QObject *parent)
 {
     qRegisterMetaType<MediaItemList>("pv::MediaItemList");
 
-    m_collator.setNumericMode(true);
-    m_collator.setCaseSensitivity(Qt::CaseInsensitive);
-    m_collator.setIgnorePunctuation(false);
+    m_resortTimer = new QTimer(this);
+    m_resortTimer->setSingleShot(true);
+    m_resortTimer->setInterval(800);
+    connect(m_resortTimer, &QTimer::timeout, this, [this]() {
+        if (m_sortKey == QLatin1String("dimensions"))
+            rebuildRowIndex();
+    });
 
     // The grid sorts and groups the whole collection with the same switches as
     // the browser, no matter which folder an entry came from.
     AppSettings *settings = AppSettings::instance();
     m_sortKey = settings->sortKey();
     m_sortAscending = settings->sortAscending();
-    m_groupByDate = settings->groupByDate();
+    m_groupMode = settings->groupMode();
     connect(settings, &AppSettings::sortChanged, this, [this, settings]() {
         setSortKey(settings->sortKey());
         setSortAscending(settings->sortAscending());
     });
-    connect(settings, &AppSettings::groupByDateChanged, this, [this, settings]() {
-        setGroupByDate(settings->groupByDate());
+    connect(settings, &AppSettings::groupModeChanged, this, [this, settings]() {
+        setGroupMode(settings->groupMode());
     });
 
     connect(FavoritesManager::instance(), &FavoritesManager::itemsChanged, this,
@@ -816,6 +1093,24 @@ FavoritesItemModel::FavoritesItemModel(QObject *parent)
                 if (generation == m_generation)
                     appendScanned(items);
             });
+    connect(MediaIndex::instance(), &MediaIndex::cleared, this, [this]() {
+        if (m_collectionId > 0)
+            reload();
+    });
+    connect(m_scanner, &MediaScanner::itemsUpdated, this,
+            [this](quint64 generation, const MediaItemList &items) {
+                if (generation == m_generation)
+                    updateScanned(items);
+            });
+    connect(m_scanner, &MediaScanner::itemsRemoved, this,
+            [this](quint64 generation, const QStringList &paths) {
+                if (generation != m_generation)
+                    return;
+                QSet<QString> keys;
+                for (const QString &path : paths)
+                    keys.insert(pathKey(path));
+                removeEntries(keys);
+            });
     connect(m_scanner, &MediaScanner::finished, this,
             [this](quint64 generation, int total, const QStringList &failedRoots) {
                 Q_UNUSED(total)
@@ -826,25 +1121,14 @@ FavoritesItemModel::FavoritesItemModel(QObject *parent)
                 pruneSelection();
             });
     connect(DimensionStore::instance(), &DimensionStore::dimensionsReady, this,
-            [this](const QHash<QString, QSize> &sizes) {
-                bool changed = false;
-                for (Entry &entry : m_entries) {
-                    const auto it = sizes.constFind(entry.path);
-                    if (it != sizes.constEnd() && entry.dimensions != *it) {
-                        entry.dimensions = *it;
-                        changed = true;
-                    }
-                }
-                if (changed)
-                    emit aspectsChanged();
-            });
+            &FavoritesItemModel::applySizes);
     connect(DimensionStore::instance(), &DimensionStore::durationsReady, this,
             [this](const QHash<QString, qint64> &durations) {
                 bool changed = false;
-                for (Entry &entry : m_entries) {
-                    const auto it = durations.constFind(entry.path);
-                    if (it != durations.constEnd() && entry.durationMs != *it) {
-                        entry.durationMs = *it;
+                for (auto it = durations.constBegin(); it != durations.constEnd(); ++it) {
+                    const int index = m_entryByKey.value(pathKey(it.key()), -1);
+                    if (index >= 0 && m_entries.at(index).durationMs != it.value()) {
+                        m_entries[index].durationMs = it.value();
                         changed = true;
                     }
                 }
@@ -863,8 +1147,8 @@ FavoritesItemModel::FavoritesItemModel(QObject *parent)
                 if (row < 0)
                     return;
                 const Entry &entry = m_entries.at(m_visible.at(row));
-                if (dimensions.isValid() && !entry.isFolder && entry.dimensions != dimensions
-                    && (!entry.isVideo || !entry.dimensions.isValid())) {
+                if (!dimensions.isEmpty() && !entry.isFolder && entry.dimensions != dimensions
+                    && (!entry.isVideo || entry.dimensions.isEmpty())) {
                     // Updates every model showing the path through dimensionsReady.
                     DimensionStore::instance()->record(entry.path, entry.modified, dimensions);
                 }
@@ -914,11 +1198,62 @@ void FavoritesItemModel::setFilterText(const QString &text)
 
 void FavoritesItemModel::setGroupByDate(bool enabled)
 {
-    if (m_groupByDate == enabled)
+    setGroupMode(enabled ? QStringLiteral("date") : QStringLiteral("none"));
+}
+
+void FavoritesItemModel::setGroupMode(const QString &mode)
+{
+    const QString normalized = mode == QLatin1String("date") || mode == QLatin1String("type")
+        ? mode : QStringLiteral("none");
+    if (m_groupMode == normalized)
         return;
-    m_groupByDate = enabled;
-    emit groupByDateChanged();
+    const bool wasDate = groupByDate();
+    m_groupMode = normalized;
+    emit groupModeChanged();
+    if (wasDate != groupByDate())
+        emit groupByDateChanged();
     rebuildRowIndex();
+}
+
+void FavoritesItemModel::setShowExcludedOnly(bool enabled)
+{
+    if (m_showExcludedOnly == enabled)
+        return;
+    m_showExcludedOnly = enabled;
+    emit showExcludedOnlyChanged();
+    reload();
+}
+
+void FavoritesItemModel::setSinglesOnly(bool enabled)
+{
+    if (m_singlesOnly == enabled)
+        return;
+    m_singlesOnly = enabled;
+    if (enabled) {
+        // The two scopes exclude each other, and the removed-files view has
+        // nothing of its own to show here.
+        m_folderScope.clear();
+        m_showExcludedOnly = false;
+        emit folderScopeChanged();
+        emit showExcludedOnlyChanged();
+    }
+    emit singlesOnlyChanged();
+    reload();
+}
+
+void FavoritesItemModel::setFolderScope(const QString &path)
+{
+    const QString cleaned = path.isEmpty()
+        ? QString() : QDir::cleanPath(QDir::fromNativeSeparators(path));
+    if (m_folderScope == cleaned)
+        return;
+    m_folderScope = cleaned;
+    if (!cleaned.isEmpty() && m_singlesOnly) {
+        m_singlesOnly = false;
+        emit singlesOnlyChanged();
+    }
+    emit folderScopeChanged();
+    reload();
 }
 
 void FavoritesItemModel::reload()
@@ -931,10 +1266,16 @@ void FavoritesItemModel::reload()
         m_collectionId > 0 ? FavoritesManager::instance()->items(m_collectionId) : QVariantList();
 
     QList<ScanRoot> roots;
-    QList<DimensionStore::Request> probes;
     const QLocale locale;
     DimensionStore *store = DimensionStore::instance();
     store->cancel(this);
+
+    // A scope replaces the collection's folders: only that folder is scanned.
+    const QString scope = m_folderScope;
+    const bool scoped = !scope.isEmpty() && QFileInfo(scope).isDir();
+    // The singles view lists exactly what was added one file at a time: no
+    // folder is scanned and no hidden-file view applies.
+    const bool singles = m_singlesOnly;
 
     m_entries.clear();
     m_entryByKey.clear();
@@ -947,14 +1288,20 @@ void FavoritesItemModel::reload()
 
         // Folders stand for their contents: the grid shows the media inside.
         if (map.value(QStringLiteral("kind")).toString() == QLatin1String("folder")) {
-            roots.append({ path, true });
+            if (!scoped && !singles)
+                roots.append({ path, true });
             continue;
         }
         if (map.value(QStringLiteral("state")).toInt() == kExcluded) {
             m_excluded.insert(pathKey(path));
             continue;
         }
-
+        // Single favored files: not part of a folder view, and not in the list
+        // of removed files.
+        if (scoped && !isInside(path, scope))
+            continue;
+        if (m_showExcludedOnly && !singles)
+            continue;
         const QFileInfo info(path);
         Entry item;
         item.itemId = map.value(QStringLiteral("id")).toInt();
@@ -973,18 +1320,17 @@ void FavoritesItemModel::reload()
         item.addedText = added.isValid()
             ? locale.toString(added.toLocalTime(), QLocale::ShortFormat)
             : QString();
-        if (item.exists) {
-            if (!store->lookup(item.path, item.modified, &item.dimensions, &item.durationMs))
-                probes.append({ item.path, item.modified, item.isVideo });
-        }
+        if (item.exists)
+            store->lookup(item.path, item.modified, &item.dimensions, &item.durationMs);
+        prepare(item);
         m_entryByKey.insert(pathKey(item.path), m_entries.size());
         m_entries.append(item);
     }
 
-    rebuildRowIndex();
+    if (scoped)
+        roots.append({ scope, true });
 
-    if (!probes.isEmpty())
-        store->request(probes, this);
+    rebuildRowIndex();
 
     emit selectionChanged();
 
@@ -996,18 +1342,31 @@ void FavoritesItemModel::reload()
     setScanning(true);
     m_scanner->requestScan(m_generation, roots, AppSettings::instance()->includeHidden());
 }
+void FavoritesItemModel::prepare(Entry &entry)
+{
+    if (entry.nameKey.isEmpty())
+        entry.nameKey = naturalSortKey(entry.fileName);
+    if (!entry.day.isValid())
+        entry.day = groupDay(entry);
+}
 
 void FavoritesItemModel::appendScanned(const MediaItemList &items)
 {
-    QList<DimensionStore::Request> probes;
-    DimensionStore *store = DimensionStore::instance();
     const QLocale locale;
-    QList<int> added;
-    added.reserve(items.size());
+    const int from = m_entries.size();
+    MediaItemList updates;
 
     for (const MediaItem &item : items) {
         const QString key = pathKey(item.path);
-        if (key.isEmpty() || m_excluded.contains(key) || m_entryByKey.contains(key))
+        if (key.isEmpty())
+            continue;
+        if (m_entryByKey.contains(key)) {
+            updates.append(item);
+            continue;
+        }
+        // In the collection view the removed files stay hidden; the "removed"
+        // view does the opposite and shows only them.
+        if (m_excluded.contains(key) != m_showExcludedOnly)
             continue;
 
         Entry entry;
@@ -1019,38 +1378,283 @@ void FavoritesItemModel::appendScanned(const MediaItemList &items)
         entry.created = item.created;
         entry.modified = item.modified;
         entry.size = item.size;
+        entry.dimensions = item.dimensions;
+        entry.durationMs = item.durationMs;
+        entry.day = item.day;
+        entry.nameKey = item.nameKey;
         entry.addedText = item.created.isValid()
             ? locale.toString(item.created.toLocalTime(), QLocale::ShortFormat)
             : QString();
-        if (!store->lookup(entry.path, entry.modified, &entry.dimensions, &entry.durationMs))
-            probes.append({ entry.path, entry.modified, entry.isVideo });
+        prepare(entry);
 
         m_entryByKey.insert(key, m_entries.size());
         m_entries.append(entry);
-        added.append(m_entries.size() - 1);
     }
-    if (added.isEmpty())
+    insertEntries(from);
+    if (!updates.isEmpty())
+        updateScanned(updates);
+}
+
+void FavoritesItemModel::updateScanned(const MediaItemList &items)
+{
+    QSet<QString> keys;
+    MediaItemList replacements;
+    for (const MediaItem &item : items) {
+        const QString key = pathKey(item.path);
+        const int index = m_entryByKey.value(key, -1);
+        if (index < 0)
+            continue;
+        MediaItem replacement = item;
+        const Entry &old = m_entries.at(index);
+        if (replacement.dimensions.isEmpty() && old.modified == replacement.modified)
+            replacement.dimensions = old.dimensions;
+        keys.insert(key);
+        replacements.append(replacement);
+    }
+    if (keys.isEmpty())
+        return;
+    // Re-inserting puts the entries where their new values sort; the
+    // selection is kept by path.
+    const QSet<QString> selected = m_selected;
+    removeEntries(keys);
+    appendScanned(replacements);
+    if (m_selected != selected) {
+        m_selected = selected;
+        pruneSelection();
+        emit dataChanged(index(0), index(qMax(0, count() - 1)), { SelectedRole });
+        emit selectionChanged();
+    }
+}
+
+void FavoritesItemModel::insertEntries(int from)
+{
+    QVector<int> fresh;
+    for (int i = from; i < m_entries.size(); ++i) {
+        if (matchesFilter(m_entries.at(i)))
+            fresh.append(i);
+    }
+    if (m_sortKey == QLatin1String("dimensions") && from < m_entries.size())
+        requestAllSizes();
+    if (fresh.isEmpty())
+        return;
+    std::sort(fresh.begin(), fresh.end(), [this](int a, int b) { return lessThan(a, b); });
+    m_rowsDirty = true;
+
+    if (m_visible.isEmpty()) {
+        beginInsertRows(QModelIndex(), 0, fresh.size() - 1);
+        m_visible = std::move(fresh);
+        endInsertRows();
+        emit countChanged();
+        return;
+    }
+
+    QVector<int> merged;
+    merged.reserve(m_visible.size() + fresh.size());
+    std::merge(m_visible.cbegin(), m_visible.cend(), fresh.cbegin(), fresh.cend(),
+               std::back_inserter(merged), [this](int a, int b) { return lessThan(a, b); });
+    int segments = 0;
+    for (int i = 0; i < merged.size(); ++i) {
+        if (merged.at(i) >= from && (i == 0 || merged.at(i - 1) < from))
+            ++segments;
+    }
+    if (segments > 64) {
+        beginResetModel();
+        m_visible = std::move(merged);
+        endResetModel();
+    } else {
+        for (int i = 0; i < merged.size();) {
+            if (merged.at(i) < from) {
+                ++i;
+                continue;
+            }
+            int end = i;
+            while (end < merged.size() && merged.at(end) >= from)
+                ++end;
+            beginInsertRows(QModelIndex(), i, end - 1);
+            m_visible.insert(i, end - i, 0);
+            for (int k = i; k < end; ++k)
+                m_visible[k] = merged.at(k);
+            endInsertRows();
+            i = end;
+        }
+    }
+    emit countChanged();
+}
+
+void FavoritesItemModel::removePaths(const QStringList &paths)
+{
+    QSet<QString> keys;
+    for (const QString &path : paths)
+        keys.insert(pathKey(path));
+    removeEntries(keys);
+}
+
+void FavoritesItemModel::removeEntries(const QSet<QString> &keys)
+{
+    QVector<bool> dead(m_entries.size(), false);
+    int deadCount = 0;
+    for (const QString &key : keys) {
+        const int index = m_entryByKey.value(key, -1);
+        if (index >= 0 && !dead.at(index)) {
+            dead[index] = true;
+            ++deadCount;
+        }
+    }
+    if (deadCount == 0)
         return;
 
-    // Insert each new entry where the current sort puts it, so the grid keeps
-    // filling in place instead of resetting on every batch.
-    for (int entryIndex : std::as_const(added)) {
-        if (!matchesFilter(m_entries.at(entryIndex)))
+    struct Run
+    {
+        int first;
+        int last;
+    };
+    QVector<Run> runs;
+    for (int row = m_visible.size() - 1; row >= 0; --row) {
+        if (!dead.at(m_visible.at(row)))
             continue;
-        const int row = insertPosition(entryIndex);
-        beginInsertRows(QModelIndex(), row, row);
-        m_visible.insert(row, entryIndex);
-        endInsertRows();
+        if (!runs.isEmpty() && runs.last().first == row + 1)
+            runs.last().first = row;
+        else
+            runs.append({ row, row });
     }
 
-    m_rowByKey.clear();
-    for (int row = 0; row < m_visible.size(); ++row)
-        m_rowByKey.insert(pathKey(m_entries.at(m_visible.at(row)).path), row);
+    QVector<int> renumber(m_entries.size(), -1);
+    QVector<Entry> remaining;
+    remaining.reserve(m_entries.size() - deadCount);
+    for (int i = 0; i < m_entries.size(); ++i) {
+        if (dead.at(i))
+            continue;
+        renumber[i] = remaining.size();
+        remaining.append(m_entries.at(i));
+    }
+    auto compact = [&]() {
+        m_entries = std::move(remaining);
+        m_entryByKey.clear();
+        m_entryByKey.reserve(m_entries.size());
+        for (int i = 0; i < m_entries.size(); ++i)
+            m_entryByKey.insert(pathKey(m_entries.at(i).path), i);
+        QVector<int> visible;
+        visible.reserve(m_visible.size());
+        for (int index : std::as_const(m_visible)) {
+            if (renumber.at(index) >= 0)
+                visible.append(renumber.at(index));
+        }
+        m_visible = std::move(visible);
+        m_rowsDirty = true;
+    };
+    if (runs.size() > 64) {
+        beginResetModel();
+        compact();
+        endResetModel();
+    } else {
+        for (const Run &run : std::as_const(runs)) {
+            beginRemoveRows(QModelIndex(), run.first, run.last);
+            m_visible.remove(run.first, run.last - run.first + 1);
+            m_rowsDirty = true;
+            endRemoveRows();
+        }
+        compact();
+    }
+    bool selectionChanged = false;
+    for (const QString &key : keys)
+        selectionChanged |= m_selected.remove(key);
+    if (selectionChanged)
+        emit this->selectionChanged();
+    if (!runs.isEmpty())
+        emit countChanged();
+}
 
-    if (!probes.isEmpty())
-        store->request(probes, this);
+void FavoritesItemModel::applySizes(const QHash<QString, QSize> &sizes)
+{
+    bool changed = false;
+    for (auto it = sizes.constBegin(); it != sizes.constEnd(); ++it) {
+        const int index = m_entryByKey.value(pathKey(it.key()), -1);
+        if (index >= 0 && m_entries.at(index).dimensions != it.value()) {
+            m_entries[index].dimensions = it.value();
+            changed = true;
+        }
+    }
+    if (!changed)
+        return;
+    emit aspectsChanged();
+    if (m_sortKey == QLatin1String("dimensions"))
+        m_resortTimer->start();
+}
 
-    emit countChanged();
+void FavoritesItemModel::requestAllSizes()
+{
+    QList<DimensionStore::Request> requests;
+    for (const Entry &entry : std::as_const(m_entries)) {
+        if (entry.exists && !entry.isFolder && !entry.dimensions.isValid())
+            requests.append({ entry.path, entry.modified, entry.isVideo });
+    }
+    if (!requests.isEmpty())
+        DimensionStore::instance()->request(requests, this, false);
+}
+
+qreal FavoritesItemModel::layoutAspect(int row) const
+{
+    if (row < 0 || row >= m_visible.size())
+        return 0;
+    const Entry &entry = m_entries.at(m_visible.at(row));
+    if (entry.isFolder || !entry.exists)
+        return JustifiedLayout::aspectFor(0, 0, entry.isVideo);
+    if (!entry.dimensions.isValid())
+        return 0;
+    return JustifiedLayout::aspectFor(entry.dimensions.width(), entry.dimensions.height(),
+                                      entry.isVideo);
+}
+
+QString FavoritesItemModel::layoutKey(int row) const
+{
+    if (row < 0 || row >= m_visible.size())
+        return QString();
+    return m_entries.at(m_visible.at(row)).path;
+}
+
+void FavoritesItemModel::requestAspects(const QList<int> &rows)
+{
+    DimensionStore *store = DimensionStore::instance();
+    QList<DimensionStore::Request> requests;
+    QHash<QString, QSize> known;
+    bool durations = false;
+    for (int row : rows) {
+        if (row < 0 || row >= m_visible.size())
+            continue;
+        Entry &entry = m_entries[m_visible.at(row)];
+        if (entry.isFolder || !entry.exists || entry.dimensions.isValid())
+            continue;
+        QSize size;
+        qint64 duration = 0;
+        if (store->lookup(entry.path, entry.modified, &size, &duration)) {
+            known.insert(entry.path, size);
+            if (duration > 0 && entry.durationMs != duration) {
+                entry.durationMs = duration;
+                durations = true;
+            }
+        } else {
+            requests.append({ entry.path, entry.modified, entry.isVideo });
+        }
+    }
+    store->request(requests, this, true);
+    if (!known.isEmpty())
+        applySizes(known);
+    if (durations) {
+        ++m_dataRevision;
+        emit dataRevisionChanged();
+    }
+}
+
+const QHash<QString, int> &FavoritesItemModel::rowIndex() const
+{
+    if (m_rowsDirty) {
+        m_rowByKey.clear();
+        m_rowByKey.reserve(m_visible.size());
+        for (int row = 0; row < m_visible.size(); ++row)
+            m_rowByKey.insert(pathKey(m_entries.at(m_visible.at(row)).path), row);
+        m_rowsDirty = false;
+    }
+    return m_rowByKey;
 }
 
 void FavoritesItemModel::setScanning(bool scanning)
@@ -1076,14 +1680,14 @@ void FavoritesItemModel::rebuildRowIndex()
             m_visible.append(i);
     }
     if (m_visible.size() > 1) {
-        std::stable_sort(m_visible.begin(), m_visible.end(),
-                         [this](int a, int b) { return lessThan(a, b); });
+        std::sort(m_visible.begin(), m_visible.end(),
+                  [this](int a, int b) { return lessThan(a, b); });
     }
-    m_rowByKey.clear();
-    for (int row = 0; row < m_visible.size(); ++row)
-        m_rowByKey.insert(pathKey(m_entries.at(m_visible.at(row)).path), row);
+    m_rowsDirty = true;
     endResetModel();
     emit countChanged();
+    if (m_sortKey == QLatin1String("dimensions"))
+        requestAllSizes();
 }
 
 bool FavoritesItemModel::matchesFilter(const Entry &entry) const
@@ -1095,6 +1699,8 @@ bool FavoritesItemModel::matchesFilter(const Entry &entry) const
 
 QDate FavoritesItemModel::groupDay(const Entry &entry)
 {
+    if (entry.day.isValid())
+        return entry.day;
     const QDateTime date = entry.created.isValid() ? entry.created : entry.modified;
     return date.isValid() ? date.date() : QDate();
 }
@@ -1123,7 +1729,12 @@ QString FavoritesItemModel::dateGroupFor(const Entry &entry) const
 
 bool FavoritesItemModel::lessThan(int a, int b) const
 {
-    if (m_groupByDate) {
+    if (m_groupMode == QLatin1String("type")) {
+        const bool videoA = m_entries.at(a).isVideo;
+        const bool videoB = m_entries.at(b).isVideo;
+        if (videoA != videoB)
+            return !videoA;  // pictures first, then videos
+    } else if (m_groupMode == QLatin1String("date")) {
         const QDate dayA = groupDay(m_entries.at(a));
         const QDate dayB = groupDay(m_entries.at(b));
         if (dayA != dayB) {
@@ -1158,14 +1769,22 @@ bool FavoritesItemModel::sortKeyLessThan(int a, int b) const
         if (ea.suffix != eb.suffix)
             return ascending(ea.suffix < eb.suffix);
     } else if (m_sortKey == QLatin1String("dimensions")) {
-        const qint64 areaA = qint64(ea.dimensions.width()) * ea.dimensions.height();
-        const qint64 areaB = qint64(eb.dimensions.width()) * eb.dimensions.height();
+        auto area = [](const QSize &size) {
+            return size.isEmpty() ? qint64(0) : qint64(size.width()) * size.height();
+        };
+        const qint64 areaA = area(ea.dimensions);
+        const qint64 areaB = area(eb.dimensions);
         if (areaA != areaB)
             return ascending(areaA < areaB);
     }
 
     // Fall back to a natural file name comparison so equal keys stay stable.
-    const int cmp = m_collator.compare(ea.fileName, eb.fileName);
+    const QByteArray &ka = ea.nameKey;
+    const QByteArray &kb = eb.nameKey;
+    const qsizetype n = qMin(ka.size(), kb.size());
+    int cmp = n > 0 ? std::memcmp(ka.constData(), kb.constData(), size_t(n)) : 0;
+    if (cmp == 0)
+        cmp = ka.size() < kb.size() ? -1 : (ka.size() > kb.size() ? 1 : 0);
     if (cmp != 0)
         return ascending(cmp < 0);
     return ascending(ea.path < eb.path);
@@ -1189,25 +1808,7 @@ void FavoritesItemModel::removeEntry(int entryIndex)
 {
     if (entryIndex < 0 || entryIndex >= m_entries.size())
         return;
-    const int row = m_visible.indexOf(entryIndex);
-    if (row >= 0) {
-        beginRemoveRows(QModelIndex(), row, row);
-        m_visible.removeAt(row);
-        endRemoveRows();
-    }
-    m_entries.removeAt(entryIndex);
-    // Visible rows point into m_entries, so shift everything behind it.
-    for (int &index : m_visible) {
-        if (index > entryIndex)
-            --index;
-    }
-    m_entryByKey.clear();
-    for (int i = 0; i < m_entries.size(); ++i)
-        m_entryByKey.insert(pathKey(m_entries.at(i).path), i);
-    m_rowByKey.clear();
-    for (int i = 0; i < m_visible.size(); ++i)
-        m_rowByKey.insert(pathKey(m_entries.at(m_visible.at(i)).path), i);
-    emit countChanged();
+    removeEntries({ pathKey(m_entries.at(entryIndex).path) });
 }
 
 // Folders are expanded asynchronously: paths that never showed up cannot be
@@ -1248,6 +1849,20 @@ bool FavoritesItemModel::setPathIncluded(const QString &path, bool included)
 
     const QString key = pathKey(path);
 
+    if (m_showExcludedOnly) {
+        // Only removed files are listed here; restoring one drops it from the
+        // list without touching the others.
+        if (included) {
+            m_excluded.remove(key);
+            removeEntry(m_entryByKey.value(key, -1));
+            if (m_selected.remove(key))
+                emit selectionChanged();
+        } else {
+            m_excluded.insert(key);
+        }
+        return true;
+    }
+
     if (!included) {
         m_excluded.insert(key);
         removeEntry(m_entryByKey.value(key, -1));
@@ -1272,25 +1887,16 @@ bool FavoritesItemModel::setPathIncluded(const QString &path, bool included)
         entry.created = info.metadataChangeTime();
     entry.modified = info.lastModified();
     entry.size = info.size();
-    DimensionStore *store = DimensionStore::instance();
-    if (entry.exists && !store->lookup(entry.path, entry.modified, &entry.dimensions,
-                                       &entry.durationMs)) {
-        store->request({ { entry.path, entry.modified, entry.isVideo } }, this);
+    if (entry.exists) {
+        DimensionStore::instance()->lookup(entry.path, entry.modified, &entry.dimensions,
+                                           &entry.durationMs);
     }
+    prepare(entry);
 
     const int entryIndex = m_entries.size();
     m_entryByKey.insert(key, entryIndex);
     m_entries.append(entry);
-    if (matchesFilter(entry)) {
-        const int row = insertPosition(entryIndex);
-        beginInsertRows(QModelIndex(), row, row);
-        m_visible.insert(row, entryIndex);
-        endInsertRows();
-        m_rowByKey.clear();
-        for (int i = 0; i < m_visible.size(); ++i)
-            m_rowByKey.insert(pathKey(m_entries.at(m_visible.at(i)).path), i);
-    }
-    emit countChanged();
+    insertEntries(entryIndex);
     return true;
 }
 
@@ -1380,22 +1986,30 @@ QVariantMap FavoritesItemModel::entryAt(int row) const
                    ? QString()
                    : ThumbnailProvider::instance()->url(entry.path,
                                                         ThumbnailProvider::kGridSize));
+    // HEIC/HEIF, AVIF and RAW only decode through the system codecs; the viewer
+    // loads those through the system image provider instead of a file URL.
+    const bool systemDecoder = FormatRegistry::needsSystemDecoder(entry.suffix);
+    map.insert(QStringLiteral("usesSystemDecoder"), systemDecoder);
+    map.insert(QStringLiteral("viewUrl"),
+               systemDecoder ? systemImageUrl(entry.path, entry.modified)
+                             : QUrl::fromLocalFile(entry.path).toString());
     return map;
 }
 
 int FavoritesItemModel::rowOfPath(const QString &path) const
 {
-    return m_rowByKey.value(pathKey(path), -1);
+    return rowIndex().value(pathKey(path), -1);
 }
 
-QString FavoritesItemModel::thumbUrlAt(int row, int size) const
+QString FavoritesItemModel::thumbUrlAt(int row, int size, bool generate) const
 {
     if (row < 0 || row >= m_visible.size())
         return QString();
     const Entry &entry = m_entries.at(m_visible.at(row));
     if (entry.isFolder || !entry.exists)
         return QString();
-    return ThumbnailProvider::instance()->urlFor(entry.path, entry.suffix, entry.modified, size);
+    return ThumbnailProvider::instance()->urlFor(entry.path, entry.suffix, entry.modified, size,
+                                                 generate);
 }
 
 QList<qreal> FavoritesItemModel::aspectRatios() const
@@ -1413,8 +2027,33 @@ QList<qreal> FavoritesItemModel::aspectRatios() const
 QVariantList FavoritesItemModel::groupLayout() const
 {
     QVariantList groups;
-    if (!m_groupByDate || m_visible.isEmpty())
+    if (!grouped() || m_visible.isEmpty())
         return groups;
+
+    if (m_groupMode == QLatin1String("type")) {
+        int start = 0;
+        bool video = m_entries.at(m_visible.at(0)).isVideo;
+        auto flush = [&](int end) {
+            QVariantMap group;
+            group.insert(QStringLiteral("label"), video ? QStringLiteral("视频")
+                                                        : QStringLiteral("图片"));
+            group.insert(QStringLiteral("start"), start);
+            group.insert(QStringLiteral("count"), end - start);
+            group.insert(QStringLiteral("year"), 0);
+            group.insert(QStringLiteral("month"), 0);
+            groups.append(group);
+        };
+        for (int row = 1; row < m_visible.size(); ++row) {
+            const bool current = m_entries.at(m_visible.at(row)).isVideo;
+            if (current != video) {
+                flush(row);
+                start = row;
+                video = current;
+            }
+        }
+        flush(m_visible.size());
+        return groups;
+    }
 
     int start = 0;
     QDate day = groupDay(m_entries.at(m_visible.at(0)));
@@ -1425,6 +2064,9 @@ QVariantList FavoritesItemModel::groupLayout() const
         group.insert(QStringLiteral("count"), end - start);
         group.insert(QStringLiteral("year"), day.isValid() ? day.year() : 0);
         group.insert(QStringLiteral("month"), day.isValid() ? day.month() : 0);
+        // Julian day of the group's date: the timeline places its marks and
+        // turns clicks back into dates with it.
+        group.insert(QStringLiteral("day"), day.isValid() ? day.toJulianDay() : 0);
         groups.append(group);
     };
     for (int row = 1; row < m_visible.size(); ++row) {

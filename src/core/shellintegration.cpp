@@ -13,21 +13,30 @@
 #include <QImageReader>
 #include <QMimeData>
 #include <QPainter>
+#include <QPointer>
 #include <QPrintDialog>
 #include <QPrinter>
 #include <QProcess>
 #include <QQuickWindow>
 #include <QUrl>
 #include <QWindow>
+#include <QAbstractNativeEventFilter>
 #include <QtQml/qqmlengine.h>
 
 #include <windows.h>
+#include <windowsx.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 
 namespace pv {
 
 namespace {
+
+// A frameless window is created as WS_POPUP, which the window manager will not
+// resize from the left or top edge. The right and bottom edges go through
+// startSystemResize(); the others are resized here, tracking the pointer in
+// screen coordinates so the window moving away from the pointer cannot feed back
+// into the calculation.
 
 QImage loadFullImage(const QString &path)
 {
@@ -196,24 +205,44 @@ void ShellIntegration::printImage(const QString &path)
 
 void ShellIntegration::applyWindowTheme(bool dark)
 {
-    const BOOL value = dark ? TRUE : FALSE;
-    // 2 == DWMWCP_ROUND, 33 == DWMWA_WINDOW_CORNER_PREFERENCE, 34 == DWMWA_BORDER_COLOR.
-    const DWORD cornerPreference = 2;
-    const COLORREF borderColor = dark ? RGB(58, 58, 58) : RGB(214, 214, 214);
-
+    m_dark = dark;
+    // 20 == DWMWA_USE_IMMERSIVE_DARK_MODE on Windows 10 2004+, 19 == the older
+    // id; 33 == DWMWA_WINDOW_CORNER_PREFERENCE, 34 == DWMWA_BORDER_COLOR.
     const QWindowList windows = QGuiApplication::topLevelWindows();
     for (QWindow *window : windows) {
         if (!window || !window->isVisible())
             continue;
-        const HWND handle = reinterpret_cast<HWND>(window->winId());
-        if (!handle)
-            continue;
-        // 20 == DWMWA_USE_IMMERSIVE_DARK_MODE on Windows 10 2004+.
-        DwmSetWindowAttribute(handle, 20, &value, sizeof(value));
-        DwmSetWindowAttribute(handle, 19, &value, sizeof(value));
-        DwmSetWindowAttribute(handle, 33, &cornerPreference, sizeof(cornerPreference));
-        DwmSetWindowAttribute(handle, 34, &borderColor, sizeof(borderColor));
+        // The corner preference has to follow the window state: a maximised or
+        // full screen window covers the screen, so rounded corners would leave
+        // the desktop visible in them.
+        applyWindowChrome(window);
+        if (!window->property("glanceChromeHooked").toBool()) {
+            window->setProperty("glanceChromeHooked", true);
+            QObject::connect(window, &QWindow::windowStateChanged, this,
+                             [this, window]() { applyWindowChrome(window); });
+        }
     }
+}
+
+void ShellIntegration::applyWindowChrome(QWindow *window)
+{
+    if (!window || !window->isVisible())
+        return;
+    const HWND handle = reinterpret_cast<HWND>(window->winId());
+    if (!handle)
+        return;
+
+    const BOOL value = m_dark ? TRUE : FALSE;
+    const DWORD cornerPreference = (window->windowState()
+                                    & (Qt::WindowMaximized | Qt::WindowFullScreen))
+                                   ? 1 /* DWMWCP_DONOTROUND */
+                                   : 2 /* DWMWCP_ROUND */;
+    const COLORREF borderColor = m_dark ? RGB(58, 58, 58) : RGB(214, 214, 214);
+
+    DwmSetWindowAttribute(handle, 20, &value, sizeof(value));
+    DwmSetWindowAttribute(handle, 19, &value, sizeof(value));
+    DwmSetWindowAttribute(handle, 33, &cornerPreference, sizeof(cornerPreference));
+    DwmSetWindowAttribute(handle, 34, &borderColor, sizeof(borderColor));
 }
 
 void ShellIntegration::startSystemMove(QQuickWindow *window)
@@ -226,6 +255,85 @@ void ShellIntegration::startSystemResize(QQuickWindow *window, int edges)
 {
     if (window)
         window->startSystemResize(Qt::Edges(edges));
+}
+
+void ShellIntegration::beginManualResize(QQuickWindow *window, int edges,
+                                         const QPoint &cursorGlobal)
+{
+    if (!window || edges == 0)
+        return;
+    m_resizeWindow = window;
+    m_resizeEdges = edges;
+    m_resizeCursor = cursorGlobal;
+    m_resizeStart = window->geometry();
+    if (!m_resizeTimer) {
+        m_resizeTimer = new QTimer(this);
+        m_resizeTimer->setInterval(10);
+        QObject::connect(m_resizeTimer, &QTimer::timeout, this, [this]() {
+            // The button going up ends the drag, wherever the pointer is.
+            if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
+                endManualResize();
+                return;
+            }
+            POINT cursor;
+            if (!GetCursorPos(&cursor))
+                return;
+            const qreal dpr = m_resizeWindow ? m_resizeWindow->devicePixelRatio() : 1.0;
+            updateManualResizeCursor(QPoint(qRound(cursor.x / dpr), qRound(cursor.y / dpr)));
+        });
+    }
+    m_resizeTimer->start();
+}
+
+void ShellIntegration::updateManualResizeCursor(const QPoint &cursorGlobal)
+{
+    if (!m_resizeWindow)
+        return;
+    const QRect start = m_resizeStart;
+    const QPoint delta = cursorGlobal - m_resizeCursor;
+    const QSize minimum = m_resizeWindow->minimumSize();
+    const int minWidth = qMax(1, minimum.width());
+    const int minHeight = qMax(1, minimum.height());
+
+    QRect target = start;
+    if (m_resizeEdges & 1) {
+        // The right edge stays put while the left one follows the pointer.
+        const int width = qMax(minWidth, start.width() - delta.x());
+        target.setLeft(start.right() - width + 1);
+    } else if (m_resizeEdges & 4) {
+        target.setWidth(qMax(minWidth, start.width() + delta.x()));
+    }
+    if (m_resizeEdges & 2) {
+        const int height = qMax(minHeight, start.height() - delta.y());
+        target.setTop(start.bottom() - height + 1);
+    } else if (m_resizeEdges & 8) {
+        target.setHeight(qMax(minHeight, start.height() + delta.y()));
+    }
+    if (target != m_resizeWindow->geometry())
+        m_resizeWindow->setGeometry(target);
+}
+
+void ShellIntegration::watchResizeRelease()
+{
+    if (!m_releaseTimer) {
+        m_releaseTimer = new QTimer(this);
+        m_releaseTimer->setInterval(30);
+        QObject::connect(m_releaseTimer, &QTimer::timeout, this, [this]() {
+            if (GetAsyncKeyState(VK_LBUTTON) & 0x8000)
+                return;
+            m_releaseTimer->stop();
+            emit resizeFinished();
+        });
+    }
+    m_releaseTimer->start();
+}
+
+void ShellIntegration::endManualResize()
+{
+    if (m_resizeTimer)
+        m_resizeTimer->stop();
+    m_resizeWindow = nullptr;
+    m_resizeEdges = 0;
 }
 
 void ShellIntegration::showSystemMenu(QQuickWindow *window, qreal x, qreal y)

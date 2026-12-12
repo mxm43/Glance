@@ -11,6 +11,9 @@ Item {
     property bool slideshowActive: false
     property bool chromeVisible: true
     property string errorText: ""
+    // The current item only decodes through the system codecs (HEIC and friends),
+    // which changes the message shown when it cannot be displayed.
+    property bool usesSystemDecoder: false
     property Item blurTarget: null
 
     readonly property var entry: (model && currentIndex >= 0 && currentIndex < model.count)
@@ -149,7 +152,9 @@ Item {
             showLayer(layer)
         } else if (item.status === Image.Error) {
             showLayer(layer)
-            errorText = "无法显示此图片"
+            errorText = usesSystemDecoder
+                        ? "无法显示此图片（HEIC/HEIF 需要系统的 HEIF 图像扩展与 HEVC 视频扩展）"
+                        : "无法显示此图片"
         }
     }
 
@@ -171,7 +176,12 @@ Item {
         errorText = ""
         const item = (model && currentIndex >= 0 && currentIndex < model.count)
                      ? model.entryAt(currentIndex) : ({})
-        const url = item.fileUrl ? item.fileUrl.toString() : ""
+        // HEIC/HEIF, AVIF and RAW come through the system image provider; every
+        // other format loads from the file itself.
+        const url = item.viewUrl !== undefined && item.viewUrl.length > 0
+                    ? item.viewUrl
+                    : (item.fileUrl ? item.fileUrl.toString() : "")
+        usesSystemDecoder = item.usesSystemDecoder === true
         pendingLayer = ""
         if (!visible || url.length === 0)
             return

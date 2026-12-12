@@ -32,10 +32,15 @@ class AppSettings : public QObject
     Q_PROPERTY(QString sortKey READ sortKey WRITE setSortKey NOTIFY sortChanged)
     Q_PROPERTY(bool sortAscending READ sortAscending WRITE setSortAscending NOTIFY sortChanged)
     Q_PROPERTY(bool groupByDate READ groupByDate WRITE setGroupByDate NOTIFY groupByDateChanged)
+    // "none", "date" or "type".
+    Q_PROPERTY(QString groupMode READ groupMode WRITE setGroupMode NOTIFY groupModeChanged)
     Q_PROPERTY(int thumbRowHeight READ thumbRowHeight WRITE setThumbRowHeight
                    NOTIFY thumbRowHeightChanged)
     Q_PROPERTY(bool sidebarPinned READ sidebarPinned WRITE setSidebarPinned
                    NOTIFY sidebarPinnedChanged)
+    // Width of the open sidebar, dragged by its right edge.
+    Q_PROPERTY(int sidebarWidth READ sidebarWidth WRITE setSidebarWidth
+                   NOTIFY sidebarWidthChanged)
     // Opening a file from Explorer: a new window or the running one, and whether
     // its folder joins the saved folder list or only the temporary one.
     Q_PROPERTY(bool openInNewWindow READ openInNewWindow WRITE setOpenInNewWindow
@@ -60,8 +65,10 @@ public:
     QString sortKey() const;
     bool sortAscending() const;
     bool groupByDate() const;
+    QString groupMode() const;
     int thumbRowHeight() const;
     bool sidebarPinned() const;
+    int sidebarWidth() const;
     bool openInNewWindow() const;
     bool rememberOpenedFolder() const;
     bool portableMode() const { return m_portable; }
@@ -70,6 +77,10 @@ public:
     Q_INVOKABLE QVariantList loadRoots() const;
     Q_INVOKABLE void saveRoots(const QVariantList &roots);
     Q_INVOKABLE void saveLastSession(const QString &folder, const QString &selectedPath);
+    // Favourite collections the user left expanded, so the tree comes back the
+    // way it was left.
+    Q_INVOKABLE bool isCollectionExpanded(int id) const;
+    Q_INVOKABLE void setCollectionExpanded(int id, bool expanded);
     Q_INVOKABLE QVariantMap lastSession() const;
     Q_INVOKABLE void setThemeMode(const QString &mode);
 
@@ -83,8 +94,10 @@ public slots:
     void setSortKey(const QString &key);
     void setSortAscending(bool value);
     void setGroupByDate(bool value);
+    void setGroupMode(const QString &mode);
     void setThumbRowHeight(int value);
     void setSidebarPinned(bool value);
+    void setSidebarWidth(int value);
     void setOpenInNewWindow(bool value);
     void setRememberOpenedFolder(bool value);
 
@@ -99,8 +112,10 @@ signals:
     void videoEndActionChanged();
     void sortChanged();
     void groupByDateChanged();
+    void groupModeChanged();
     void thumbRowHeightChanged();
     void sidebarPinnedChanged();
+    void sidebarWidthChanged();
     void openInNewWindowChanged();
     void rememberOpenedFolderChanged();
 

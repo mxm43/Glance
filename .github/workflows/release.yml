@@ -56,15 +56,42 @@ jobs:
           path: ${{ env.ZIP_PATH }}
           retention-days: 7
 
+      # The release body is the matching section of CHANGELOG.md, prefixed with
+      # the portable-build notes; GitHub appends its own change list below it.
+      - name: Compose release notes
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $version = '${{ github.ref_name }}'.TrimStart('v')
+          $lines = Get-Content -LiteralPath CHANGELOG.md -Encoding UTF8
+          $start = -1
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match ('^##\s+v?' + [regex]::Escape($version) + '(\s|$)')) { $start = $i; break }
+          }
+          if ($start -lt 0) { throw "CHANGELOG.md 中没有 $version 的条目" }
+          $end = $lines.Count
+          for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^##\s') { $end = $i; break }
+          }
+          $notes = @(
+            'Windows x64 免安装绿色版（解压即用，含 `portable.txt`，配置与缩略图保存在程序目录）。'
+            ''
+            '- 系统要求：Windows 10 1809 及以上 / Windows 11'
+            '- 未做代码签名，首次运行如出现 SmartScreen 提示，请选择「更多信息 → 仍要运行」'
+            ''
+          )
+          $section = @($lines[($start + 1)..($end - 1)])
+          while ($section.Count -gt 0 -and [string]::IsNullOrWhiteSpace($section[0])) {
+            $section = @($section | Select-Object -Skip 1)
+          }
+          $notes += $section
+          Set-Content -LiteralPath release-notes.md -Value $notes -Encoding utf8
+
       - name: Publish release
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ env.ZIP_PATH }}
+          body_path: release-notes.md
           generate_release_notes: true
           fail_on_unmatched_files: true
-          body: |
-            Windows x64 免安装绿色版（解压即用，含 `portable.txt`，配置与缩略图保存在程序目录）。
-
-            - 系统要求：Windows 10 1809 及以上 / Windows 11
-            - 未做代码签名，首次运行如出现 SmartScreen 提示，请选择「更多信息 → 仍要运行」

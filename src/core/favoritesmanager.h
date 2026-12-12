@@ -1,9 +1,9 @@
 #pragma once
 
+#include "layoutsource.h"
 #include "mediaitem.h"
 
 #include <QAbstractListModel>
-#include <QCollator>
 #include <QDateTime>
 #include <QHash>
 #include <QObject>
@@ -15,6 +15,7 @@
 #include <QtQml/qqmlregistration.h>
 
 class QQmlEngine;
+class QTimer;
 class QJSEngine;
 
 namespace pv {
@@ -38,8 +39,12 @@ public:
     Q_INVOKABLE bool renameCollection(int id, const QString &name);
     Q_INVOKABLE bool removeCollection(int id);
     Q_INVOKABLE int itemCount(int collectionId) const;
+    // Files added to the collection one by one (not through a favored folder).
+    Q_INVOKABLE int singleFileCount(int collectionId) const;
 
     Q_INVOKABLE bool addPaths(int collectionId, const QStringList &paths);
+    // Folders and files dropped from Explorer onto a collection in the sidebar.
+    Q_INVOKABLE bool addDroppedUrls(int collectionId, const QList<QUrl> &urls);
     Q_INVOKABLE bool removeItem(int itemId);
     Q_INVOKABLE QVariantList items(int collectionId) const;
     // Effective membership: true when the file itself is favored or it lives
@@ -56,6 +61,16 @@ public:
     // Folder entries of one collection, as shown in the sidebar tree.
     Q_INVOKABLE QVariantList folders(int collectionId) const;
     Q_INVOKABLE bool removeFolderEntry(int collectionId, const QString &path);
+    // Moves or copies one favored folder into another collection, together with
+    // the per-file exclusions recorded for that folder.
+    Q_INVOKABLE bool moveFolderEntry(int fromCollectionId, int toCollectionId,
+                                     const QString &path);
+    Q_INVOKABLE bool copyFolderEntry(int fromCollectionId, int toCollectionId,
+                                     const QString &path);
+    // Copies a whole collection, folder exclusions included.
+    Q_INVOKABLE int duplicateCollection(int id, const QString &name);
+    // Reorders the favored folders of one collection (sidebar drag sort).
+    Q_INVOKABLE bool moveFolderOrder(int collectionId, int from, int to);
 
     // Streaming JSONL export/import. Returns an empty string on success and a
     // human readable message otherwise.
@@ -79,6 +94,8 @@ private:
     bool setPathIncludedInternal(int collectionId, const QString &path, bool included,
                                  int *itemId = nullptr);
     QStringList folderPathsInternal(int collectionId) const;
+    bool transferFolderEntry(int fromCollectionId, int toCollectionId, const QString &path,
+                             bool move);
 
     QString m_databasePath;
     QString m_connectionName;
@@ -88,16 +105,30 @@ private:
 // media files, reloading asynchronously when a collection changes. The whole
 // collection is sorted and grouped as one list, independently of which folder
 // an entry came from.
-class FavoritesItemModel : public QAbstractListModel
+class FavoritesItemModel : public QAbstractListModel, public LayoutSource
 {
     Q_OBJECT
     QML_ELEMENT
+    Q_INTERFACES(pv::LayoutSource)
     Q_PROPERTY(int collectionId READ collectionId WRITE setCollectionId NOTIFY collectionIdChanged)
     Q_PROPERTY(int count READ count NOTIFY countChanged)
     Q_PROPERTY(QString sortKey READ sortKey WRITE setSortKey NOTIFY sortChanged)
     Q_PROPERTY(bool sortAscending READ sortAscending WRITE setSortAscending NOTIFY sortChanged)
     Q_PROPERTY(QString filterText READ filterText WRITE setFilterText NOTIFY filterChanged)
     Q_PROPERTY(bool groupByDate READ groupByDate WRITE setGroupByDate NOTIFY groupByDateChanged)
+    Q_PROPERTY(QString groupMode READ groupMode WRITE setGroupMode NOTIFY groupModeChanged)
+    Q_PROPERTY(bool grouped READ grouped NOTIFY groupModeChanged)
+    // Browses only this folder of the collection, still honoring the files
+    // removed from it. Empty means the whole collection.
+    Q_PROPERTY(QString folderScope READ folderScope WRITE setFolderScope
+                   NOTIFY folderScopeChanged)
+    // Lists only the files added to the collection one by one, leaving out
+    // everything that comes from a favored folder.
+    Q_PROPERTY(bool singlesOnly READ singlesOnly WRITE setSinglesOnly
+                   NOTIFY singlesOnlyChanged)
+    // Lists only the files removed from the collection/folder.
+    Q_PROPERTY(bool showExcludedOnly READ showExcludedOnly WRITE setShowExcludedOnly
+                   NOTIFY showExcludedOnlyChanged)
     Q_PROPERTY(int thumbVersion READ thumbVersion NOTIFY thumbVersionChanged)
     // Bumped when entry fields beyond the thumb change (video duration).
     Q_PROPERTY(int dataRevision READ dataRevision NOTIFY dataRevisionChanged)
@@ -134,7 +165,9 @@ public:
     QString sortKey() const { return m_sortKey; }
     bool sortAscending() const { return m_sortAscending; }
     QString filterText() const { return m_filterText; }
-    bool groupByDate() const { return m_groupByDate; }
+    bool groupByDate() const { return m_groupMode == QLatin1String("date"); }
+    QString groupMode() const { return m_groupMode; }
+    bool grouped() const { return m_groupMode != QLatin1String("none"); }
     int thumbVersion() const { return m_thumbVersion; }
     int dataRevision() const { return m_dataRevision; }
     int selectedCount() const { return m_selected.size(); }
@@ -144,10 +177,18 @@ public:
     void setSortAscending(bool ascending);
     void setFilterText(const QString &text);
     void setGroupByDate(bool enabled);
+    void setGroupMode(const QString &mode);
+    QString folderScope() const { return m_folderScope; }
+    void setFolderScope(const QString &path);
+    bool singlesOnly() const { return m_singlesOnly; }
+    void setSinglesOnly(bool enabled);
+    bool showExcludedOnly() const { return m_showExcludedOnly; }
+    void setShowExcludedOnly(bool enabled);
 
     Q_INVOKABLE void reload();
+    Q_INVOKABLE void removePaths(const QStringList &paths);
     Q_INVOKABLE QVariantMap entryAt(int row) const;
-    Q_INVOKABLE QString thumbUrlAt(int row, int size) const;
+    Q_INVOKABLE QString thumbUrlAt(int row, int size, bool generate = true) const;
     Q_INVOKABLE QList<qreal> aspectRatios() const;
     Q_INVOKABLE int rowOfPath(const QString &path) const;
     // [{label, start, count, year, month}] for consecutive date groups.
@@ -162,12 +203,24 @@ public:
     // Toggles one file without rescanning the favorited folders.
     Q_INVOKABLE bool setPathIncluded(const QString &path, bool included);
 
+    // LayoutSource
+    int layoutCount() const override { return m_visible.size(); }
+    qreal layoutAspect(int row) const override;
+    QString layoutKey(int row) const override;
+    int layoutRowOfKey(const QString &key) const override { return rowOfPath(key); }
+    QVariantList layoutGroups() const override { return groupLayout(); }
+    void requestAspects(const QList<int> &rows) override;
+
 signals:
     void collectionIdChanged();
     void countChanged();
     void sortChanged();
     void filterChanged();
     void groupByDateChanged();
+    void groupModeChanged();
+    void folderScopeChanged();
+    void singlesOnlyChanged();
+    void showExcludedOnlyChanged();
     void thumbVersionChanged();
     void dataRevisionChanged();
     void selectionChanged();
@@ -190,10 +243,20 @@ private:
         qint64 size = 0;
         QSize dimensions;
         qint64 durationMs = 0;
+        QDate day;
+        QByteArray nameKey;
     };
 
     static QString pathKey(const QString &path);
     void appendScanned(const MediaItemList &items);
+    void updateScanned(const MediaItemList &items);
+    // Inserts m_entries[from..] where the sort puts them.
+    void insertEntries(int from);
+    void removeEntries(const QSet<QString> &keys);
+    void applySizes(const QHash<QString, QSize> &sizes);
+    void requestAllSizes();
+    const QHash<QString, int> &rowIndex() const;
+    static void prepare(Entry &entry);
     void setScanning(bool scanning);
     void rebuildRowIndex();
     // Visible order helpers (indices into m_entries).
@@ -213,14 +276,18 @@ private:
     QVector<Entry> m_entries;
     QVector<int> m_visible;
     QHash<QString, int> m_entryByKey;  // path key -> index in m_entries
-    QHash<QString, int> m_rowByKey;    // path key -> visible row
+    mutable QHash<QString, int> m_rowByKey; // path key -> visible row
+    mutable bool m_rowsDirty = true;
     QSet<QString> m_selected;          // path keys
     QSet<QString> m_excluded;          // path keys hidden from a favored folder
     QString m_sortKey = QStringLiteral("name");
     bool m_sortAscending = true;
     QString m_filterText;
-    bool m_groupByDate = true;
-    QCollator m_collator;
+    QString m_groupMode = QStringLiteral("date");
+    QString m_folderScope;
+    bool m_singlesOnly = false;
+    bool m_showExcludedOnly = false;
+    QTimer *m_resortTimer = nullptr;
     quint64 m_generation = 0;
     bool m_scanning = false;
     bool m_suppressReload = false;

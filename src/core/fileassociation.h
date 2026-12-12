@@ -18,6 +18,7 @@ class FileAssociation : public QObject
     Q_OBJECT
     QML_ELEMENT
     QML_SINGLETON
+    Q_PROPERTY(QString lastError READ lastError NOTIFY lastErrorChanged)
 
 public:
     static FileAssociation *instance();
@@ -32,19 +33,26 @@ public:
     Q_INVOKABLE QStringList registeredSuffixes() const;
     Q_INVOKABLE bool isRegisteredFor(const QString &suffix) const;
     Q_INVOKABLE bool isDefaultFor(const QString &suffix) const;
-    Q_INVOKABLE void openDefaultAppsSettings();
+    Q_INVOKABLE bool openDefaultAppsSettings();
+    QString lastError() const { return m_lastError; }
 
     // Re-points existing registrations at the running executable when the
     // portable folder was moved or the executable renamed. No-op otherwise.
     void refreshRegisteredPaths();
 
+signals:
+    void lastErrorChanged();
+
 private:
     explicit FileAssociation(QObject *parent = nullptr);
 
     static QString progIdForSuffix(const QString &suffix);
-    void registerProgId(const QString &progId, const QString &description, bool video);
-    void registerApplicationEntry();
+    bool registerProgId(const QString &progId, const QString &description, bool video);
+    bool registerApplicationEntry();
+    bool updateDefaultApplication(const QStringList &suffixes);
+    void setLastError(const QString &error);
     void notifyShell();
+    QString m_lastError;
 };
 
 } // namespace pv

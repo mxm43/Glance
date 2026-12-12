@@ -13,9 +13,18 @@ ComboBox {
     readonly property color rowTextColor: Theme.text
     readonly property color rowHighlightColor: Theme.selection
 
+    // The Basic style draws a plain square frame; the rest of the app is rounded.
+    background: Rectangle {
+        objectName: "comboBoxBackground"
+        radius: Theme.radius
+        color: Theme.elevated
+        border.width: 1
+        border.color: root.hovered || root.visualFocus ? Theme.accent : Theme.border
+    }
+
     delegate: ItemDelegate {
         id: row
-        width: root.width
+        width: ListView.view ? ListView.view.width : root.width
         height: 30
         text: modelData
         highlighted: root.highlightedIndex === index
@@ -41,17 +50,18 @@ ComboBox {
     }
 
     // The popup is drawn from the theme rather than from the inherited palette,
-    // so the list keeps the app's surface colour in both themes.
+    // so the list keeps the app's surface colour in both themes. The rows are
+    // held a little away from the frame, so nothing square shows through its
+    // rounded corners.
     popup: Popup {
         y: root.height + 4
         width: root.width
         implicitHeight: contentItem.implicitHeight + topPadding + bottomPadding
-        topPadding: 4
-        bottomPadding: 4
+        padding: 4
 
         background: Rectangle {
             objectName: "comboBoxPopupBackground"
-            radius: Theme.radius + 2
+            radius: Theme.cardRadius
             color: Theme.elevated
             border.width: 1
             border.color: Theme.border

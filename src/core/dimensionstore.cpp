@@ -1,18 +1,12 @@
 #include "dimensionstore.h"
 
+#include "mediaindex.h"
 #include "mfthumbnail.h"
-#include "platformutils.h"
 #include "wicdecoder.h"
 
-#include <QBuffer>
 #include <QCoreApplication>
-#include <QDataStream>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
 #include <QImageIOHandler>
 #include <QImageReader>
-#include <QSaveFile>
 #include <QThreadPool>
 #include <QTimer>
 
@@ -20,34 +14,24 @@ namespace pv {
 
 namespace {
 
-constexpr quint32 kMagic = 0x50564432; // "PVD2" (adds video duration)
-constexpr int kChunkSize = 24;
+constexpr int kVisibleChunk = 6;
+constexpr int kBackgroundChunk = 24;
 
 } // namespace
 
 DimensionStore::DimensionStore(QObject *parent)
     : QObject(parent)
 {
-    m_file = dataDirectory() + QStringLiteral("/dimensions.bin");
     m_pool = new QThreadPool(this);
     m_pool->setMaxThreadCount(3);
     m_pool->setExpiryTimeout(10000);
 
     m_flushTimer = new QTimer(this);
     m_flushTimer->setSingleShot(true);
-    m_flushTimer->setInterval(100);
+    m_flushTimer->setInterval(60);
     connect(m_flushTimer, &QTimer::timeout, this, &DimensionStore::flush);
 
-    m_saveTimer = new QTimer(this);
-    m_saveTimer->setSingleShot(true);
-    m_saveTimer->setInterval(5000);
-    connect(m_saveTimer, &QTimer::timeout, this, &DimensionStore::save);
-
-    if (QCoreApplication::instance()) {
-        connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this,
-                &DimensionStore::save);
-    }
-    load();
+    connect(MediaIndex::instance(), &MediaIndex::cleared, this, &DimensionStore::clearCache);
 }
 
 DimensionStore *DimensionStore::instance()
@@ -55,15 +39,14 @@ DimensionStore *DimensionStore::instance()
     static DimensionStore *s_instance = nullptr;
     if (!s_instance) {
         s_instance = new DimensionStore;
-        // Join the probe threads and persist the cache before Qt tears down
-        // (QTest-style mains never emit aboutToQuit).
+        // Join the probe threads before Qt tears down.
         qAddPostRoutine([]() {
             DimensionStore *store = s_instance;
             s_instance = nullptr;
-            store->m_queue.clear();
+            store->m_visible.clear();
+            store->m_background.clear();
             store->m_pool->clear();
             store->m_pool->waitForDone();
-            store->save();
             delete store;
         });
     }
@@ -71,11 +54,18 @@ DimensionStore *DimensionStore::instance()
 }
 
 bool DimensionStore::lookup(const QString &path, const QDateTime &modified, QSize *size,
-                            qint64 *durationMs) const
+                            qint64 *durationMs)
 {
-    const auto it = m_entries.constFind(path);
-    if (it == m_entries.constEnd() || it->modified != modified.toMSecsSinceEpoch())
-        return false;
+    const qint64 stamp = modified.toMSecsSinceEpoch();
+    auto it = m_entries.constFind(path);
+    if (it == m_entries.constEnd() || it->modified != stamp) {
+        Entry entry;
+        entry.modified = stamp;
+        if (!MediaIndex::instance()->lookupDimensions(path, stamp, &entry.size,
+                                                      &entry.durationMs))
+            return false;
+        it = m_entries.insert(path, entry);
+    }
     if (size)
         *size = it->size;
     if (durationMs)
@@ -83,37 +73,84 @@ bool DimensionStore::lookup(const QString &path, const QDateTime &modified, QSiz
     return true;
 }
 
-void DimensionStore::request(const QList<Request> &requests, const QObject *owner)
+void DimensionStore::request(const QList<Request> &requests, const QObject *owner, bool visible)
 {
+    if (visible) {
+        // The new visible set replaces what this owner asked for before.
+        QList<Pending> kept;
+        kept.reserve(m_visible.size());
+        for (const Pending &pending : std::as_const(m_visible)) {
+            if (pending.owner != owner) {
+                kept.append(pending);
+                continue;
+            }
+            auto state = m_state.find(pending.request.path);
+            if (state != m_state.end() && !(*state & Running)) {
+                *state &= ~Visible;
+                if (*state == 0)
+                    m_state.erase(state);
+            }
+        }
+        m_visible = std::move(kept);
+    }
+
     for (const Request &request : requests) {
-        if (request.path.isEmpty() || m_queued.contains(request.path))
+        if (request.path.isEmpty())
             continue;
-        m_queued.insert(request.path);
-        m_queue.append({ request, owner });
+        quint8 &state = m_state[request.path];
+        if (state & Running)
+            continue;
+        if (visible) {
+            if (state & Visible)
+                continue;
+            state |= Visible;
+            m_visible.append({ request, owner });
+        } else {
+            if (state & Background)
+                continue;
+            state |= Background;
+            m_background.append({ request, owner });
+        }
     }
     dispatch();
 }
 
 void DimensionStore::cancel(const QObject *owner)
 {
-    QList<Pending> kept;
-    kept.reserve(m_queue.size());
-    for (const Pending &pending : std::as_const(m_queue)) {
-        if (pending.owner == owner)
-            m_queued.remove(pending.request.path);
-        else
-            kept.append(pending);
-    }
-    m_queue = std::move(kept);
+    auto drop = [this, owner](QList<Pending> &queue, quint8 flag, qsizetype from) {
+        QList<Pending> kept;
+        for (qsizetype i = from; i < queue.size(); ++i) {
+            const Pending &pending = queue.at(i);
+            if (pending.owner != owner) {
+                kept.append(pending);
+                continue;
+            }
+            auto state = m_state.find(pending.request.path);
+            if (state != m_state.end() && !(*state & Running)) {
+                *state &= ~flag;
+                if (*state == 0)
+                    m_state.erase(state);
+            }
+        }
+        queue = std::move(kept);
+    };
+    drop(m_visible, Visible, 0);
+    drop(m_background, Background, m_backgroundHead);
+    m_backgroundHead = 0;
 }
 
 void DimensionStore::record(const QString &path, const QDateTime &modified, const QSize &size,
                             qint64 durationMs)
 {
-    if (path.isEmpty() || !size.isValid())
+    if (path.isEmpty() || size.isEmpty())
         return;
+    store(path, modified.toMSecsSinceEpoch(), size, durationMs);
+}
+
+void DimensionStore::store(const QString &path, qint64 stamp, const QSize &size,
+                           qint64 durationMs)
+{
     Entry &entry = m_entries[path];
-    const qint64 stamp = modified.toMSecsSinceEpoch();
     // Recording only the size (thumbnail pipeline) must not forget a duration
     // that was probed earlier.
     if (durationMs <= 0 && entry.modified == stamp)
@@ -123,13 +160,17 @@ void DimensionStore::record(const QString &path, const QDateTime &modified, cons
     entry.modified = stamp;
     entry.size = size;
     entry.durationMs = durationMs;
-    m_dirty = true;
-    m_saveTimer->start();
+    MediaIndex::instance()->recordDimensions(path, stamp, size, durationMs);
     m_batch.insert(path, size);
     if (durationMs > 0)
         m_durationBatch.insert(path, durationMs);
     if (!m_flushTimer->isActive())
         m_flushTimer->start();
+}
+
+void DimensionStore::clearCache()
+{
+    m_entries.clear();
 }
 
 QSize DimensionStore::probe(const QString &path, bool video)
@@ -153,16 +194,43 @@ qint64 DimensionStore::probeDuration(const QString &path)
     return probeVideoDurationMs(path);
 }
 
+bool DimensionStore::takeChunk(QList<Request> *chunk)
+{
+    while (!m_visible.isEmpty() && chunk->size() < kVisibleChunk) {
+        const Pending pending = m_visible.takeFirst();
+        auto state = m_state.find(pending.request.path);
+        if (state == m_state.end() || !(*state & Visible) || (*state & Running))
+            continue;
+        *state = Running;
+        chunk->append(pending.request);
+    }
+    if (!chunk->isEmpty())
+        return true;
+    while (m_backgroundHead < m_background.size() && chunk->size() < kBackgroundChunk) {
+        const Pending &pending = m_background.at(m_backgroundHead++);
+        auto state = m_state.find(pending.request.path);
+        if (state == m_state.end() || !(*state & Background) || (*state & Running))
+            continue;
+        *state = Running;
+        chunk->append(pending.request);
+    }
+    if (m_backgroundHead >= m_background.size()) {
+        m_background.clear();
+        m_backgroundHead = 0;
+    } else if (m_backgroundHead > 4096) {
+        m_background.remove(0, m_backgroundHead);
+        m_backgroundHead = 0;
+    }
+    return !chunk->isEmpty();
+}
+
 void DimensionStore::dispatch()
 {
     const int maxThreads = m_pool->maxThreadCount();
-    while (m_running < maxThreads && !m_queue.isEmpty()) {
+    while (m_running < maxThreads) {
         QList<Request> chunk;
-        const int n = qMin(kChunkSize, int(m_queue.size()));
-        chunk.reserve(n);
-        for (int i = 0; i < n; ++i)
-            chunk.append(m_queue.at(i).request);
-        m_queue.remove(0, n);
+        if (!takeChunk(&chunk))
+            break;
         ++m_running;
         m_pool->start([this, chunk]() {
             QList<QSize> sizes;
@@ -194,24 +262,22 @@ void DimensionStore::finishChunk(const QList<Request> &requests, const QList<QSi
     --m_running;
     for (int i = 0; i < requests.size(); ++i) {
         const Request &request = requests.at(i);
-        m_queued.remove(request.path);
+        m_state.remove(request.path);
         const QSize size = sizes.at(i);
-        if (size.isValid()) {
-            record(request.path, request.modified, size, durations.value(i));
-        } else {
-            // Remember failures too, so unreadable files are not probed every run.
-            Entry &entry = m_entries[request.path];
-            entry.modified = request.modified.toMSecsSinceEpoch();
-            entry.size = QSize();
-            m_dirty = true;
-            m_saveTimer->start();
-        }
+        // Failures are remembered too, so unreadable files are not probed again.
+        const QSize known = size.isEmpty() ? QSize(0, 0) : size;
+        store(request.path, request.modified.toMSecsSinceEpoch(), known, durations.value(i));
+        // Always answer, even when another request stored the same size.
+        m_batch.insert(request.path, known);
     }
+    // One signal per finished chunk keeps visible tiles responsive.
+    flush();
     dispatch();
 }
 
 void DimensionStore::flush()
 {
+    m_flushTimer->stop();
     if (m_batch.isEmpty())
         return;
     const QHash<QString, QSize> batch = std::move(m_batch);
@@ -221,61 +287,6 @@ void DimensionStore::flush()
     emit dimensionsReady(batch);
     if (!durations.isEmpty())
         emit durationsReady(durations);
-}
-
-void DimensionStore::load()
-{
-    QFile file(m_file);
-    if (!file.open(QIODevice::ReadOnly))
-        return;
-    QDataStream header(&file);
-    quint32 magic = 0;
-    header >> magic;
-    if (magic != kMagic)
-        return;
-    const QByteArray data = qUncompress(file.readAll());
-    QDataStream in(data);
-    in.setVersion(QDataStream::Qt_6_5);
-    quint32 count = 0;
-    in >> count;
-    m_entries.reserve(count);
-    for (quint32 i = 0; i < count && in.status() == QDataStream::Ok; ++i) {
-        QString path;
-        qint64 modified = 0;
-        qint32 w = 0;
-        qint32 h = 0;
-        qint64 duration = 0;
-        in >> path >> modified >> w >> h >> duration;
-        if (in.status() != QDataStream::Ok)
-            break;
-        m_entries.insert(path,
-                         { modified, w > 0 && h > 0 ? QSize(w, h) : QSize(), duration });
-    }
-}
-
-void DimensionStore::save()
-{
-    if (!m_dirty)
-        return;
-    QByteArray data;
-    {
-        QDataStream out(&data, QIODevice::WriteOnly);
-        out.setVersion(QDataStream::Qt_6_5);
-        out << quint32(m_entries.size());
-        for (auto it = m_entries.constBegin(); it != m_entries.constEnd(); ++it) {
-            out << it.key() << it->modified << qint32(it->size.width())
-                << qint32(it->size.height()) << qint64(it->durationMs);
-        }
-    }
-    QDir().mkpath(QFileInfo(m_file).absolutePath());
-    QSaveFile file(m_file);
-    if (!file.open(QIODevice::WriteOnly))
-        return;
-    QDataStream header(&file);
-    header << kMagic;
-    file.write(qCompress(data, 3));
-    if (file.commit())
-        m_dirty = false;
 }
 
 } // namespace pv

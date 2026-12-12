@@ -22,6 +22,9 @@ namespace pv {
 
 namespace {
 
+// Thumbnail requests that may wait for a worker; older ones are dropped.
+constexpr qsizetype kMaxQueued = 240;
+
 bool keepsAlpha(const QString &suffix)
 {
     static const QSet<QString> formats = {
@@ -104,8 +107,11 @@ public:
 
         QMetaObject::invokeMethod(
             m_provider,
-            [p = m_provider, path = m_path, size = m_size, outFile = m_outFile, dimensions,
-             ok]() { p->complete(path, size, outFile, dimensions, ok); },
+            [p = m_provider, task = this, path = m_path, size = m_size, outFile = m_outFile,
+             dimensions, ok]() {
+                p->complete(path, size, outFile, dimensions, ok);
+                p->finished(task);
+            },
             Qt::QueuedConnection);
     }
 
@@ -157,7 +163,7 @@ QString ThumbnailProvider::cacheFile(const QString &path, const QDateTime &modif
 }
 
 QString ThumbnailProvider::urlFor(const QString &path, const QString &suffix,
-                                  const QDateTime &modified, int size)
+                                  const QDateTime &modified, int size, bool generate)
 {
     if (path.isEmpty())
         return QString();
@@ -179,7 +185,9 @@ QString ThumbnailProvider::urlFor(const QString &path, const QString &suffix,
         return readyUrl;
     }
 
-    schedule(path, suffix.isEmpty() ? QFileInfo(path).suffix().toLower() : suffix, modified, size);
+    if (generate)
+        schedule(path, suffix.isEmpty() ? QFileInfo(path).suffix().toLower() : suffix, modified,
+                 size);
     return QString();
 }
 
@@ -198,8 +206,46 @@ void ThumbnailProvider::schedule(const QString &path, const QString &suffix,
 
     QDir().mkpath(QFileInfo(outFile).absolutePath());
 
+    if (!m_epochPending) {
+        m_epochPending = true;
+        QMetaObject::invokeMethod(this, [this]() {
+            m_epochPending = false;
+            ++m_epoch;
+        }, Qt::QueuedConnection);
+    }
+
     m_pending.insert(outFile);
-    m_pool->start(new ThumbTask(this, path, suffix, size, outFile));
+    auto *task = new ThumbTask(this, path, suffix, size, outFile);
+    // Owned here: deleted once finished or dropped, so a pointer in m_tasks
+    // always names a live task.
+    task->setAutoDelete(false);
+    m_tasks.append({ task, outFile });
+    m_pool->start(task, m_epoch);
+
+    // Drop the oldest requests that have not started: their tiles are long gone
+    // (scrolled or jumped past). A tile still on screen asks again the next time
+    // any thumbnail completes.
+    for (qsizetype i = 0; m_tasks.size() > kMaxQueued && i < m_tasks.size();) {
+        QRunnable *old = m_tasks.at(i).first;
+        if (old != task && m_pool->tryTake(old)) {
+            m_pending.remove(m_tasks.at(i).second);
+            m_tasks.removeAt(i);
+            delete old;
+        } else {
+            ++i;
+        }
+    }
+}
+
+void ThumbnailProvider::finished(QRunnable *task)
+{
+    for (qsizetype i = 0; i < m_tasks.size(); ++i) {
+        if (m_tasks.at(i).first == task) {
+            m_tasks.removeAt(i);
+            break;
+        }
+    }
+    delete task;
 }
 
 void ThumbnailProvider::complete(const QString &path, int size, const QString &outFile,
@@ -224,3 +270,4 @@ QImage ThumbnailProvider::renderMedia(const QString &path, const QString &suffix
 }
 
 } // namespace pv
+

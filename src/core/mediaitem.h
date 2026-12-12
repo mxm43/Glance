@@ -20,7 +20,9 @@ struct MediaItem
     qint64 size = 0;
     QDateTime created;     // file creation time (fallback: modification time)
     QDateTime modified;
-    QSize dimensions;      // filled lazily once the media is decoded
+    QDate day;             // local date of `created`, for date groups
+    QByteArray nameKey;    // naturalSortKey(fileName)
+    QSize dimensions;      // filled lazily; (0, 0) when the file cannot be read
     qint64 durationMs = 0; // videos only, filled by the probe
 
     bool isValid() const { return !path.isEmpty() && kind != Kind::Unknown; }

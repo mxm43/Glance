@@ -20,22 +20,32 @@ Item {
     property string sortKey: "name"
     property bool sortAscending: true
     property bool groupByDate: false
+    // "none", "date" or "type".
+    property string groupMode: "none"
     property string title: ""
+    // Only the files removed from the collection/folder are listed.
+    property bool showExcludedOnly: false
+    // Only the files added to the collection one by one are listed; there is
+    // nothing removed to show there.
+    property bool singlesView: false
     // Item used for the popup menus' frosted background (must not contain popups).
     property Item blurTarget: null
     // Item rendered (blurred) behind the bar; must not contain the bar itself.
     property Item backdropSource: null
 
     signal sortRequested(string key, bool ascending)
-    signal groupToggled(bool enabled)
+    signal groupModeRequested(string mode)
+    signal showExcludedRequested(bool enabled)
     signal refreshRequested()
     signal addSelectionClicked()
     signal deleteSelectionClicked()
+    signal deleteFilesClicked()
     signal copySelectionClicked()
     signal clearSelectionClicked()
 
     readonly property bool selecting: selectionMode
-    readonly property bool expanded: groupByDate || selecting
+    readonly property bool expanded: grouped || selecting
+    readonly property bool grouped: groupMode !== "" && groupMode !== "none"
     readonly property alias panelWidth: panel.width
 
     implicitHeight: 48
@@ -54,6 +64,19 @@ Item {
             if (sortOptions[i].key === sortKey)
                 return sortOptions[i].label
         return "名称"
+    }
+
+    readonly property var groupOptions: [
+        { mode: "none", label: "不分组", glyph: "\uE8FD" },
+        { mode: "date", label: "按日期", glyph: "\uE787" },
+        { mode: "type", label: "按文件类型", glyph: "\uE8A5" }
+    ]
+
+    function groupLabel() {
+        for (let i = 0; i < groupOptions.length; ++i)
+            if (groupOptions[i].mode === groupMode)
+                return groupOptions[i].label
+        return "不分组"
     }
 
     component BarButton: Item {
@@ -228,8 +251,9 @@ Item {
                 objectName: "addSelectionButton"
                 visible: root.selecting
                 enabled: root.selectedCount > 0
-                glyph: "\uE734"
-                label: "添加到收藏夹"
+                glyph: root.showExcludedOnly ? "\uE8FB" : "\uE734"
+                label: root.showExcludedOnly ? "取消移出"
+                                         : (root.favoritesMode ? "移到其他收藏夹" : "添加到收藏夹")
                 onClicked: root.addSelectionClicked()
             }
             BarButton {
@@ -240,14 +264,26 @@ Item {
                 label: "复制"
                 onClicked: root.copySelectionClicked()
             }
+            // Nothing to un-favorite while the removed files are being shown.
             BarButton {
                 objectName: "deleteSelectionButton"
-                visible: root.selecting
+                visible: root.selecting && !root.showExcludedOnly
                 enabled: root.selectedCount > 0
                 glyph: root.favoritesMode ? "\uE738" : "\uE74D"
                 label: root.favoritesMode ? "从收藏夹移除" : "删除"
                 danger: !root.favoritesMode
                 onClicked: root.deleteSelectionClicked()
+            }
+            // Inside a collection the files themselves live on disk, so they
+            // can still be deleted from there.
+            BarButton {
+                objectName: "deleteFilesButton"
+                visible: root.selecting && root.favoritesMode
+                enabled: root.selectedCount > 0
+                glyph: "\uE74D"
+                label: "删除文件"
+                danger: true
+                onClicked: root.deleteFilesClicked()
             }
         }
 
@@ -288,12 +324,24 @@ Item {
                                           sortButton.height + 10)
             }
             BarButton {
+                id: groupButton
                 objectName: "groupButton"
                 visible: !root.selecting
-                glyph: "\uE787"
-                checked: root.groupByDate
-                tooltip: root.groupByDate ? "取消按日期分组" : "按日期分组"
-                onClicked: root.groupToggled(!root.groupByDate)
+                glyph: "\uE8FD"
+                checked: root.grouped
+                tooltip: "分组：" + root.groupLabel()
+                onClicked: groupMenu.popup(groupButton, groupButton.width - groupMenu.width,
+                                           groupButton.height + 10)
+            }
+            // Inside a collection (or one of its folders) the button swaps the
+            // grid to the files that were removed from it.
+            BarButton {
+                objectName: "showExcludedButton"
+                visible: !root.selecting && root.favoritesMode && !root.singlesView
+                glyph: "\uE7BA"
+                checked: root.showExcludedOnly
+                tooltip: root.showExcludedOnly ? "显示全部文件" : "只看移出收藏夹的文件"
+                onClicked: root.showExcludedRequested(!root.showExcludedOnly)
             }
             BarButton {
                 objectName: "refreshButton"
@@ -347,6 +395,23 @@ Item {
                     visible: pillArea.containsMouse
                     text: "取消选择 (Esc)"
                 }
+            }
+        }
+    }
+
+    AppMenu {
+        id: groupMenu
+        objectName: "groupMenu"
+        blurTarget: root.blurTarget
+
+        Repeater {
+            model: root.groupOptions
+            delegate: AppMenuItem {
+                required property var modelData
+                text: modelData.label
+                iconGlyph: modelData.glyph
+                selected: root.groupMode === modelData.mode
+                onTriggered: root.groupModeRequested(modelData.mode)
             }
         }
     }

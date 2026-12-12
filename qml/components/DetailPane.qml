@@ -19,10 +19,16 @@ Item {
     readonly property var exif: info.exif === undefined ? [] : info.exif
     readonly property string description: info.description === undefined ? "" : info.description
 
-    visible: x < (parent ? parent.width : 0)
+    visible: slide > 0.001
     width: paneWidth
-    x: root.shown ? (parent ? parent.width - width - 12 : 0) : (parent ? parent.width + 8 : 0)
-    Behavior on x { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+    // The pane slides by a factor instead of by its position: a position bound to
+    // the window width re-animates on every resize, which flashed the pane open
+    // when the window was being scaled.
+    readonly property real hiddenX: parent ? parent.width + 8 : 0
+    readonly property real shownX: parent ? parent.width - width - 12 : 0
+    property real slide: root.shown ? 1 : 0
+    Behavior on slide { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+    x: hiddenX + (shownX - hiddenX) * slide
 
     component Row2: Item {
         id: rowItem

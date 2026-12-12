@@ -4,6 +4,7 @@
 
 #include <QCoreApplication>
 #include <QDesktopServices>
+#include <QDebug>
 #include <QDir>
 #include <QFileInfo>
 #include <QSettings>
@@ -22,6 +23,7 @@ namespace {
 const char *kImageProgId = "PicViewer.Image";
 const char *kVideoProgId = "PicViewer.Video";
 const char *kLegacyExeName = "PicViewer.exe";
+const QString kCapabilitiesPath = QStringLiteral("Software\\Glance\\Capabilities");
 
 QString classesRoot()
 {
@@ -70,6 +72,29 @@ QString openCommand()
     return QStringLiteral("\"%1\" \"%2\"").arg(exePath(), QStringLiteral("%1"));
 }
 
+// Executable a "shell/open/command" value points at.
+QString commandExePath(const QString &command)
+{
+    if (command.startsWith(QLatin1Char('"'))) {
+        const int end = command.indexOf(QLatin1Char('"'), 1);
+        if (end > 1)
+            return command.mid(1, end - 1);
+    }
+    const int space = command.indexOf(QLatin1Char(' '));
+    return space > 0 ? command.left(space) : command;
+}
+
+// A registration needs repairing only when its executable is gone (the portable
+// folder was moved or deleted) or still names the pre-rebrand binary.
+bool commandIsStale(const QString &command)
+{
+    const QString registered = commandExePath(command);
+    if (registered.isEmpty() || !QFileInfo::exists(registered))
+        return true;
+    return QFileInfo(registered).fileName().compare(QLatin1String(kLegacyExeName),
+                                                    Qt::CaseInsensitive) == 0;
+}
+
 QString imageDescription()
 {
     return QStringLiteral("Glance 图片");
@@ -107,7 +132,7 @@ QString FileAssociation::progIdForSuffix(const QString &suffix)
         : QString::fromLatin1(kImageProgId);
 }
 
-void FileAssociation::registerProgId(const QString &progId, const QString &description,
+bool FileAssociation::registerProgId(const QString &progId, const QString &description,
                                      bool video)
 {
     QSettings progIdSettings(classesRoot() + progId, QSettings::NativeFormat);
@@ -120,19 +145,68 @@ void FileAssociation::registerProgId(const QString &progId, const QString &descr
     }
     progIdSettings.setValue(QStringLiteral("shell/edit/command/."), openCommand());
     progIdSettings.sync();
+    if (progIdSettings.status() != QSettings::NoError) {
+        setLastError(QStringLiteral("无法注册 Glance 的文件打开命令，请检查当前用户的注册表权限"));
+        return false;
+    }
+    return true;
 }
 
-void FileAssociation::registerApplicationEntry()
+bool FileAssociation::registerApplicationEntry()
 {
     QSettings appSettings(applicationKey(exeName()), QSettings::NativeFormat);
     appSettings.setValue(QStringLiteral("FriendlyAppName"), QStringLiteral("Glance"));
     appSettings.setValue(QStringLiteral("ApplicationCompany"), QStringLiteral("Glance"));
     appSettings.setValue(QStringLiteral("shell/open/command/."), openCommand());
     appSettings.sync();
+    if (appSettings.status() != QSettings::NoError) {
+        setLastError(QStringLiteral("无法注册 Glance 的应用信息，请检查当前用户的注册表权限"));
+        return false;
+    }
+    return true;
+}
+
+void FileAssociation::setLastError(const QString &error)
+{
+    if (m_lastError == error)
+        return;
+    m_lastError = error;
+    if (!error.isEmpty())
+        qWarning().noquote() << error;
+    emit lastErrorChanged();
+}
+
+bool FileAssociation::updateDefaultApplication(const QStringList &suffixes)
+{
+    QSettings capabilities(QStringLiteral("HKEY_CURRENT_USER\\") + kCapabilitiesPath,
+                           QSettings::NativeFormat);
+    QSettings applications(QStringLiteral("HKEY_CURRENT_USER\\Software\\RegisteredApplications"),
+                           QSettings::NativeFormat);
+    capabilities.clear();
+    if (suffixes.isEmpty()) {
+        applications.remove(QStringLiteral("Glance"));
+    } else {
+        capabilities.setValue(QStringLiteral("ApplicationName"), QStringLiteral("Glance"));
+        capabilities.setValue(QStringLiteral("ApplicationDescription"),
+                              QStringLiteral("Glance 图片与视频浏览器"));
+        capabilities.setValue(QStringLiteral("ApplicationIcon"), exePath() + QStringLiteral(",0"));
+        for (const QString &suffix : suffixes)
+            capabilities.setValue(QStringLiteral("FileAssociations/.") + suffix,
+                                  progIdForSuffix(suffix));
+        applications.setValue(QStringLiteral("Glance"), kCapabilitiesPath);
+    }
+    capabilities.sync();
+    applications.sync();
+    if (capabilities.status() != QSettings::NoError || applications.status() != QSettings::NoError) {
+        setLastError(QStringLiteral("无法更新 Windows 默认应用注册，请检查当前用户的注册表权限"));
+        return false;
+    }
+    return true;
 }
 
 int FileAssociation::registerExtensions(const QStringList &suffixes)
 {
+    setLastError({});
     QStringList imageSuffixes;
     QStringList videoSuffixes;
     for (const QString &suffix : suffixes) {
@@ -145,9 +219,10 @@ int FileAssociation::registerExtensions(const QStringList &suffixes)
             imageSuffixes.append(normalized.toLower());
     }
 
-    registerProgId(QString::fromLatin1(kImageProgId), imageDescription(), false);
-    registerProgId(QString::fromLatin1(kVideoProgId), videoDescription(), true);
-    registerApplicationEntry();
+    if (!registerProgId(QString::fromLatin1(kImageProgId), imageDescription(), false)
+        || !registerProgId(QString::fromLatin1(kVideoProgId), videoDescription(), true)
+        || !registerApplicationEntry())
+        return -1;
 
     QSettings appSettings(applicationKey(exeName()), QSettings::NativeFormat);
 
@@ -158,14 +233,25 @@ int FileAssociation::registerExtensions(const QStringList &suffixes)
         extSettings.setValue(QStringLiteral("OpenWithProgids/") + progId, QString());
         extSettings.setValue(QStringLiteral("OpenWithList/a"), exeName());
         extSettings.sync();
+        if (extSettings.status() != QSettings::NoError)
+            return false;
 
         appSettings.setValue(QStringLiteral("SupportedTypes/.") + suffix, QString());
+        return true;
     };
 
-    for (const QString &suffix : imageSuffixes)
-        applySuffix(suffix, QString::fromLatin1(kImageProgId));
-    for (const QString &suffix : videoSuffixes)
-        applySuffix(suffix, QString::fromLatin1(kVideoProgId));
+    for (const QString &suffix : imageSuffixes) {
+        if (!applySuffix(suffix, QString::fromLatin1(kImageProgId))) {
+            setLastError(QStringLiteral("无法保存 .%1 的文件关联").arg(suffix));
+            return -1;
+        }
+    }
+    for (const QString &suffix : videoSuffixes) {
+        if (!applySuffix(suffix, QString::fromLatin1(kVideoProgId))) {
+            setLastError(QStringLiteral("无法保存 .%1 的文件关联").arg(suffix));
+            return -1;
+        }
+    }
 
     // Registering a subset must not leave stale entries behind.
     QStringList all = FormatRegistry::imageSuffixes();
@@ -175,7 +261,15 @@ int FileAssociation::registerExtensions(const QStringList &suffixes)
             appSettings.remove(QStringLiteral("SupportedTypes/.") + suffix);
     }
     appSettings.sync();
+    if (appSettings.status() != QSettings::NoError) {
+        setLastError(QStringLiteral("无法保存 Glance 支持的文件格式"));
+        return -1;
+    }
 
+    QStringList selected = imageSuffixes;
+    selected += videoSuffixes;
+    if (!updateDefaultApplication(selected))
+        return -1;
     notifyShell();
     return imageSuffixes.size() + videoSuffixes.size();
 }
@@ -211,6 +305,7 @@ QStringList FileAssociation::registeredSuffixes() const
 
 int FileAssociation::unregisterExtensions(const QStringList &suffixes)
 {
+    setLastError({});
     int removed = 0;
     for (const QString &suffix : suffixes) {
         const QString normalized = suffix.startsWith(QLatin1Char('.')) ? suffix.mid(1) : suffix;
@@ -228,21 +323,32 @@ int FileAssociation::unregisterExtensions(const QStringList &suffixes)
         if (isOurOpenWithEntry(extSettings.value(QStringLiteral("OpenWithList/a")).toString()))
             extSettings.remove(QStringLiteral("OpenWithList/a"));
         extSettings.sync();
+        if (extSettings.status() != QSettings::NoError) {
+            setLastError(QStringLiteral("无法移除 .%1 的文件关联").arg(normalized));
+            return -1;
+        }
 
         for (const QString &key : QStringList(staleApplicationKeys()) << applicationKey(exeName())) {
             QSettings appSettings(key, QSettings::NativeFormat);
             appSettings.remove(QStringLiteral("SupportedTypes/.") + normalized);
             appSettings.sync();
+            if (appSettings.status() != QSettings::NoError) {
+                setLastError(QStringLiteral("无法移除 Glance 支持的文件格式"));
+                return -1;
+            }
         }
         if (ours)
             ++removed;
     }
+    if (!updateDefaultApplication(registeredSuffixes()))
+        return -1;
     notifyShell();
     return removed;
 }
 
 bool FileAssociation::unregisterAll()
 {
+    setLastError({});
     QStringList all = FormatRegistry::imageSuffixes();
     all += FormatRegistry::videoSuffixes();
 
@@ -257,6 +363,10 @@ bool FileAssociation::unregisterAll()
         if (isOurOpenWithEntry(extSettings.value(QStringLiteral("OpenWithList/a")).toString()))
             extSettings.remove(QStringLiteral("OpenWithList/a"));
         extSettings.sync();
+        if (extSettings.status() != QSettings::NoError) {
+            setLastError(QStringLiteral("无法移除 .%1 的文件关联").arg(suffix));
+            return false;
+        }
     }
 
     QSettings imageProgId(classesRoot() + QString::fromLatin1(kImageProgId),
@@ -265,12 +375,24 @@ bool FileAssociation::unregisterAll()
     QSettings videoProgId(classesRoot() + QString::fromLatin1(kVideoProgId),
                           QSettings::NativeFormat);
     videoProgId.remove(QStringLiteral(""));
+    imageProgId.sync();
+    videoProgId.sync();
+    if (imageProgId.status() != QSettings::NoError || videoProgId.status() != QSettings::NoError) {
+        setLastError(QStringLiteral("无法移除 Glance 的文件打开命令"));
+        return false;
+    }
 
     for (const QString &key : QStringList(staleApplicationKeys()) << applicationKey(exeName())) {
         QSettings appSettings(key, QSettings::NativeFormat);
         appSettings.clear();
         appSettings.sync();
+        if (appSettings.status() != QSettings::NoError) {
+            setLastError(QStringLiteral("无法移除 Glance 的应用信息"));
+            return false;
+        }
     }
+    if (!updateDefaultApplication({}))
+        return false;
     notifyShell();
     return true;
 }
@@ -308,9 +430,14 @@ bool FileAssociation::isDefaultFor(const QString &suffix) const
     return extSettings.value(QStringLiteral(".")).toString() == progId;
 }
 
-void FileAssociation::openDefaultAppsSettings()
+bool FileAssociation::openDefaultAppsSettings()
 {
-    QDesktopServices::openUrl(QUrl(QStringLiteral("ms-settings:defaultapps")));
+    setLastError({});
+    if (QDesktopServices::openUrl(
+            QUrl(QStringLiteral("ms-settings:defaultapps?registeredAppUser=Glance"))))
+        return true;
+    setLastError(QStringLiteral("无法打开 Windows 默认应用设置，请手动打开「设置 → 应用 → 默认应用」"));
+    return false;
 }
 
 void FileAssociation::refreshRegisteredPaths()
@@ -332,20 +459,42 @@ void FileAssociation::refreshRegisteredPaths()
     }
     const bool missingApp = !QSettings(applicationKey(exeName()), QSettings::NativeFormat)
                                  .contains(commandKey);
-    const bool imageStale = hasImage
-        && (imageProgId.value(commandKey).toString() != openCommand()
-            || imageProgId.value(QStringLiteral(".")).toString() != imageDescription());
-    const bool videoStale = hasVideo
-        && (videoProgId.value(commandKey).toString() != openCommand()
-            || videoProgId.value(QStringLiteral(".")).toString() != videoDescription());
-    if (staleKeys.isEmpty() && !missingApp && !imageStale && !videoStale)
+    const bool imagePathStale = hasImage
+        && commandIsStale(imageProgId.value(commandKey).toString());
+    const bool videoPathStale = hasVideo
+        && commandIsStale(videoProgId.value(commandKey).toString());
+    const bool imageLabelStale = hasImage
+        && imageProgId.value(QStringLiteral(".")).toString() != imageDescription();
+    const bool videoLabelStale = hasVideo
+        && videoProgId.value(QStringLiteral(".")).toString() != videoDescription();
+    QSettings applications(QStringLiteral("HKEY_CURRENT_USER\\Software\\RegisteredApplications"),
+                           QSettings::NativeFormat);
+    if (applications.value(QStringLiteral("Glance")).toString() != kCapabilitiesPath) {
+        if (!updateDefaultApplication(registeredSuffixes()))
+            return;
+    }
+    if (staleKeys.isEmpty() && !missingApp && !imagePathStale && !videoPathStale
+        && !imageLabelStale && !videoLabelStale)
         return;
 
-    if (hasImage)
-        registerProgId(QString::fromLatin1(kImageProgId), imageDescription(), false);
-    if (hasVideo)
-        registerProgId(QString::fromLatin1(kVideoProgId), videoDescription(), true);
-    registerApplicationEntry();
+    if (imagePathStale
+        && !registerProgId(QString::fromLatin1(kImageProgId), imageDescription(), false))
+        return;
+    if (videoPathStale
+        && !registerProgId(QString::fromLatin1(kVideoProgId), videoDescription(), true))
+        return;
+    // A stale label is only cosmetic: refresh the text without touching the
+    // command, so a second copy does not take the associations over.
+    if (imageLabelStale && !imagePathStale) {
+        imageProgId.setValue(QStringLiteral("."), imageDescription());
+        imageProgId.sync();
+    }
+    if (videoLabelStale && !videoPathStale) {
+        videoProgId.setValue(QStringLiteral("."), videoDescription());
+        videoProgId.sync();
+    }
+    if (!registerApplicationEntry())
+        return;
 
     QSettings currentApp(applicationKey(exeName()), QSettings::NativeFormat);
     for (const QString &key : staleKeys) {
@@ -359,6 +508,8 @@ void FileAssociation::refreshRegisteredPaths()
         staleApp.sync();
     }
     currentApp.sync();
+    if (!updateDefaultApplication(registeredSuffixes()))
+        return;
 
     QStringList all = FormatRegistry::imageSuffixes();
     all += FormatRegistry::videoSuffixes();

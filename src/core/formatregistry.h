@@ -23,6 +23,8 @@ public:
     static Kind kindForSuffix(const QString &suffix);
     static Kind kindForPath(const QString &path);
     static bool isAnimatedSuffix(const QString &suffix);
+    // True for formats Qt has no image plugin for: they need the Windows codecs.
+    static bool needsSystemDecoder(const QString &suffix);
 
     // Name filters suitable for a file dialog, e.g. "*.jpg".
     static QStringList allMediaPatterns();

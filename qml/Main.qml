@@ -30,6 +30,15 @@ ApplicationWindow {
     property string detailPath: ""
     // Paths waiting for a collection in the picker (used for whole folders).
     property var pickerPaths: []
+    // Folder of a collection that is being browsed on its own (still honoring
+    // the files removed from it).
+    property string scopedFolderPath: ""
+    // { action, from, path } while the picker is choosing a destination for a
+    // favored folder; null for the usual "add these items" flow.
+    property var folderTransfer: null
+    // Collection highlighted while paths are dragged in from Explorer over the
+    // sidebar, -1 when the drop would open them instead.
+    property int dragOverCollectionId: -1
     property bool detailShown: false
     // Window state to restore when the full-screen slideshow stops.
     property int visibilityBeforeSlideshow: Window.Windowed
@@ -40,6 +49,7 @@ ApplicationWindow {
     // only the caption buttons stay live while a layer is open.
     readonly property bool dialogOpen: settingsDialog.visible || collectionPicker.visible
                                        || newCollectionDialog.visible
+                                       || deleteConfirmDialog.visible
     readonly property bool floatingOpen: dialogOpen || detailPane.shown
 
     function dismissFloatingLayer() {
@@ -49,6 +59,8 @@ ApplicationWindow {
             collectionPicker.close()
         else if (newCollectionDialog.visible)
             newCollectionDialog.close()
+        else if (deleteConfirmDialog.visible)
+            deleteConfirmDialog.close()
         else if (detailPane.shown)
             window.detailShown = false
     }
@@ -63,7 +75,11 @@ ApplicationWindow {
     // Collapsed to a 48px icon rail; it opens on hover and only takes layout
     // space once it is pinned (otherwise it floats above the grid).
     readonly property int sidebarRailWidth: 48
-    readonly property int sidebarFullWidth: 220
+    // Live width while the edge is dragged; the setting is written on release so
+    // a drag does not hit the disk on every frame.
+    property int sidebarWidthDrag: 0
+    readonly property int sidebarFullWidth: sidebarWidthDrag > 0 ? sidebarWidthDrag
+                                                                 : AppSettings.sidebarWidth
     property bool sidebarHoverOpen: false
     readonly property bool sidebarPinned: AppSettings.sidebarPinned
     readonly property bool sidebarOpen: sidebarPinned || sidebarHoverOpen
@@ -133,6 +149,28 @@ ApplicationWindow {
         grid.forceActiveFocus()
     }
 
+    // Browsing a folder that belongs to a collection keeps applying the files
+    // removed from it; plain folders have no such rules.
+    function openCollectionFolder(id, path) {
+        const name = collectionNameById(id)
+        scopedFolderPath = path
+        favoritesModel.singlesOnly = false
+        favoritesModel.folderScope = path
+        favoritesModel.showExcludedOnly = false
+        openCollection(id, name)
+        collectionName = path.substring(path.lastIndexOf("/") + 1)
+    }
+
+    // The files that were added to the collection one by one, without their
+    // folder: listed on their own, with the same sorting and grouping.
+    function openCollectionSingles(id) {
+        scopedFolderPath = ""
+        favoritesModel.folderScope = ""
+        favoritesModel.showExcludedOnly = false
+        favoritesModel.singlesOnly = true
+        openCollection(id, collectionNameById(id))
+    }
+
     // Search filters whichever list is on screen.
     function applySearch(text) {
         grid.exitSelectionMode()
@@ -152,6 +190,10 @@ ApplicationWindow {
     }
 
     function openCollectionById(id) {
+        scopedFolderPath = ""
+        favoritesModel.singlesOnly = false
+        favoritesModel.folderScope = ""
+        favoritesModel.showExcludedOnly = false
         for (let i = 0; i < collectionsList.length; ++i) {
             if (collectionsList[i].id === id) {
                 openCollection(id, collectionsList[i].name)
@@ -165,6 +207,10 @@ ApplicationWindow {
         favoritesMode = false
         collectionId = -1
         collectionName = ""
+        scopedFolderPath = ""
+        favoritesModel.singlesOnly = false
+        favoritesModel.folderScope = ""
+        favoritesModel.showExcludedOnly = false
         searchText = ""
         favoritesModel.filterText = ""
         controller.setFilterText("")
@@ -263,6 +309,31 @@ ApplicationWindow {
         return rows
     }
 
+    // Puts the files shown in the "removed" view back into the collection.
+    function restoreSelected() {
+        const paths = activeModel.selectedPaths()
+        if (paths.length === 0)
+            return
+        for (let i = 0; i < paths.length; ++i)
+            favoritesModel.setPathIncluded(paths[i], true)
+        grid.exitSelectionMode()
+        toast.show("已取消移出 " + paths.length + " 个文件")
+    }
+
+    // Files waiting for the confirmation dialog before they go to the recycle
+    // bin. Deleting is not undoable from the app, so a click on a selection
+    // asks first.
+    property var pendingDelete: []
+
+    // Inside a collection the tiles stand for files on disk, so they can be
+    // deleted from there instead of only being un-favorited.
+    function deleteSelectedFiles() {
+        const paths = activeModel.selectedPaths()
+        if (paths.length === 0)
+            return
+        requestFileDeletion(paths)
+    }
+
     function deleteRows(rows) {
         if (rows.length === 0)
             return
@@ -278,15 +349,41 @@ ApplicationWindow {
         }
         if (paths.length === 0)
             return
+        requestFileDeletion(paths)
+    }
+
+    function requestFileDeletion(paths) {
+        if (paths.length === 0)
+            return
+        pendingDelete = paths
+        deleteConfirmDialog.open()
+    }
+
+    function confirmFileDeletion() {
+        const paths = pendingDelete
+        pendingDelete = []
+        if (paths.length === 0)
+            return
+        // The grid notes what is at the top of the viewport before the files
+        // go, so the list can stay there and the cards can glide into place.
+        grid.rememberTop()
+        grid.captureRemovalTiles()
         const removed = ShellIntegration.deleteToRecycleBin(paths)
-        if (removed > 0) {
-            controller.model.removePaths(paths)
-            toast.show("已将 " + removed + " 个项目移到回收站")
-            if (viewerOpen && controller.model.count === 0)
-                closeViewer()
-        } else {
+        if (removed <= 0) {
+            grid.finishRemovalTransition()
             toast.show("删除失败", true)
+            return
         }
+        if (favoritesMode) {
+            favoritesModel.clearSelection()
+            favoritesModel.removePaths(paths)
+        } else {
+            controller.model.removePaths(paths)
+        }
+        Qt.callLater(grid.completeRemoval)
+        toast.show("已将 " + removed + " 个项目移到回收站")
+        if (viewerOpen && activeModel.count === 0)
+            closeViewer()
     }
 
     function removeFromCollection(rows) {
@@ -324,7 +421,9 @@ ApplicationWindow {
     }
 
     function openPickerForRows(rows, fromSelection) {
+        folderTransfer = null
         pickerPaths = []
+        collectionPicker.heading = "添加到收藏夹"
         collectionPicker.rows = rows
         collectionPicker.fromSelection = fromSelection === true
         collectionPicker.subtitle = rows.length === 1
@@ -336,7 +435,9 @@ ApplicationWindow {
 
     // Collects whole folders (or any paths) instead of grid rows.
     function openPickerForPaths(paths) {
+        folderTransfer = null
         pickerPaths = paths
+        collectionPicker.heading = "添加到收藏夹"
         collectionPicker.rows = []
         collectionPicker.fromSelection = false
         collectionPicker.subtitle = paths.length === 1
@@ -350,12 +451,32 @@ ApplicationWindow {
         if (paths.length === 0)
             return
         if (FavoritesManager.addPaths(id, paths))
-            toast.show("已添加到收藏夹")
+            toast.show("已添加到收藏夹「" + collectionNameById(id) + "」")
         else
             toast.show("这些项目已在收藏夹中", true)
         refreshCollections()
         if (favoritesMode)
             favoritesModel.reload()
+    }
+
+    // Folders (and files) dragged in from Explorer onto a collection in the
+    // sidebar join that collection instead of opening.
+    function addDroppedToCollection(id, urls) {
+        if (FavoritesManager.addDroppedUrls(id, urls))
+            toast.show("已添加到收藏夹「" + collectionNameById(id) + "」")
+        else
+            toast.show("这些项目已在收藏夹「" + collectionNameById(id) + "」中", true)
+        refreshCollections()
+        if (favoritesMode)
+            favoritesModel.reload()
+    }
+
+    // Collection under a point of the window's drop area (both use the window's
+    // coordinate system), or -1 when the pointer is not over one.
+    function collectionUnderDrag(x, y) {
+        if (!window.sidebarOpen)
+            return -1
+        return sidebar.collectionIdAt(Qt.point(x, y))
     }
 
     function addRowsToCollection(id, rows) {
@@ -372,6 +493,39 @@ ApplicationWindow {
         else
             toast.show("这些项目已在收藏夹中", true)
         refreshCollections()
+    }
+
+    // Moves or copies one favored folder to another collection. The folder's
+    // own file exclusions travel with it.
+    function transferFolder(action, fromId, toId, path) {
+        if (fromId === toId) {
+            toast.show("已在收藏夹「" + collectionNameById(toId) + "」中", true)
+            return
+        }
+        const move = action === "move"
+        const ok = move ? FavoritesManager.moveFolderEntry(fromId, toId, path)
+                        : FavoritesManager.copyFolderEntry(fromId, toId, path)
+        if (!ok) {
+            toast.show(move ? "移动失败" : "复制失败", true)
+            return
+        }
+        refreshCollections()
+        if (favoritesMode)
+            favoritesModel.reload()
+        toast.show((move ? "已移动到收藏夹「" : "已复制到收藏夹「")
+                   + collectionNameById(toId) + "」")
+    }
+
+    function openPickerForFolderTransfer(action, fromId, path) {
+        folderTransfer = { action: action, from: fromId, path: path }
+        pickerPaths = []
+        collectionPicker.rows = []
+        collectionPicker.fromSelection = false
+        collectionPicker.heading = action === "move" ? "移动到收藏夹" : "复制到收藏夹"
+        collectionPicker.subtitle = "选择要" + (action === "move" ? "移动" : "复制")
+                                    + "到的收藏夹"
+        collectionPicker.collections = collectionsList
+        collectionPicker.open()
     }
 
     Component.onCompleted: {
@@ -476,6 +630,9 @@ ApplicationWindow {
                 height: parent.height
                 width: window.sidebarPinned ? window.sidebarFullWidth : window.sidebarRailWidth
                 Behavior on width {
+                    // The dragged edge has to track the pointer, not animate
+                    // behind it; the release leaves the width unchanged anyway.
+                    enabled: window.sidebarWidthDrag === 0
                     NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
                 }
             }
@@ -514,17 +671,32 @@ ApplicationWindow {
                     itemCount: grid.count
                     sortKey: AppSettings.sortKey
                     sortAscending: AppSettings.sortAscending
-                    groupByDate: AppSettings.groupByDate
+                    groupMode: AppSettings.groupMode
+                    showExcludedOnly: favoritesModel.showExcludedOnly
+                    singlesView: favoritesModel.singlesOnly
                     onSortRequested: function(key, ascending) {
                         // Both lists follow the shared sort settings.
                         AppSettings.sortKey = key
                         AppSettings.sortAscending = ascending
                     }
-                    onGroupToggled: function(enabled) { AppSettings.groupByDate = enabled }
+                    onGroupModeRequested: function(mode) { AppSettings.groupMode = mode }
+                    onShowExcludedRequested: function(show) {
+                        grid.exitSelectionMode()
+                        favoritesModel.showExcludedOnly = show
+                    }
                     onRefreshRequested: window.refreshActiveView()
-                    onAddSelectionClicked: window.openPickerForRows(window.selectedRows(), true)
+                    onAddSelectionClicked: {
+                        if (favoritesModel.showExcludedOnly)
+                            window.restoreSelected()
+                        else
+                            window.openPickerForRows(window.selectedRows(), true)
+                    }
                     onDeleteSelectionClicked: {
                         window.deleteRows(window.selectedRows())
+                        grid.exitSelectionMode()
+                    }
+                    onDeleteFilesClicked: {
+                        window.deleteSelectedFiles()
                         grid.exitSelectionMode()
                     }
                     onCopySelectionClicked: {
@@ -582,14 +754,6 @@ ApplicationWindow {
                                  : "点击侧边栏的「添加文件夹」选择要浏览的目录，或用「打开图片或视频」直接挑选文件。
 如果图片在子文件夹里，右键点击左侧的文件夹，选择「包含子文件夹」。"
                 }
-
-                BusyIndicator {
-                    anchors.centerIn: parent
-                    running: window.favoritesMode ? scanningFavorites : controller.busy
-                    visible: running
-                    width: 40
-                    height: 40
-                }
             }
         }
 
@@ -646,6 +810,15 @@ ApplicationWindow {
                                                           : window.sidebarRailWidth
                         widthAnim.start()
                     }
+                    // Dragging the sidebar's edge resizes it live: the width is
+                    // followed without animating, or the panel would lag behind
+                    // the pointer.
+                    function onSidebarFullWidthChanged() {
+                        if (window.sidebarOpen) {
+                            widthAnim.stop()
+                            sidebarHost.animatedWidth = window.sidebarFullWidth
+                        }
+                    }
                 }
 
                 NumberAnimation {
@@ -665,23 +838,34 @@ ApplicationWindow {
 
                 Sidebar {
                     id: sidebar
+                    objectName: "sidebar"
                     width: window.sidebarFullWidth
                     height: parent.height
                     x: 0
                     expanded: window.sidebarOpen
                     pinned: window.sidebarPinned
                     favoritesRevision: window.favoritesRevision
-                    tempRoots: controller.tempRoots
+                    dropTargetCollectionId: window.dragOverCollectionId
+                    folderRows: controller.folderRows
                     collections: window.collectionsList
-                    roots: controller.roots
                     currentCollectionId: window.collectionId
-                    currentFolder: controller.currentFolder
+                    // A collection folder browsed on its own also lights up.
+                    currentFolder: window.favoritesMode && window.scopedFolderPath.length > 0
+                                   ? window.scopedFolderPath : controller.currentFolder
+                    // The "files added one by one" row of the collection on screen.
+                    currentSinglesCollectionId: window.favoritesMode
+                                               && favoritesModel.singlesOnly
+                                               ? window.collectionId : -1
                     showingAllRoots: controller.showingAllRoots
                     favoritesLabel: window.favoritesMode ? window.collectionName : ""
 
                     onCollectionSelected: function(id) {
                         window.clearSelection()
                         window.openCollectionById(id)
+                    }
+                    onCollectionSinglesRequested: function(id) {
+                        window.clearSelection()
+                        window.openCollectionSingles(id)
                     }
                     onFolderSelected: function(path) {
                         window.clearSelection()
@@ -704,15 +888,38 @@ ApplicationWindow {
                     onPinToggled: window.toggleSidebar()
                     onExpandRequested: window.sidebarHoverOpen = true
                     onFolderReorderRequested: function(from, to) {
-                        controller.moveRoot(from, to)
+                        controller.moveFolderRow(from, to)
+                    }
+                    // The pin button on a folder row: saved in the list, or only
+                    // opened for now.
+                    onFolderPinToggled: function(path, pinned) {
+                        if (pinned) {
+                            controller.promoteTempRoot(path)
+                            toast.show("已固定到文件夹列表")
+                        } else {
+                            controller.demoteRoot(path)
+                            toast.show("已取消固定，重启后不再显示")
+                        }
+                    }
+                    // A folder dragged from the folder list onto a collection.
+                    onFolderToCollectionRequested: function(path, id) {
+                        window.addPathsToCollection(id, [path])
                     }
                     onCollectionContextMenu: function(id, position) {
                         collectionMenu.targetId = id
                         collectionMenu.popup(position.x, position.y)
                     }
-                    onCollectionFolderRequested: function(id) {
+                    onCollectionFolderRequested: function(id, path) {
+                        // Clicking a favored folder browses that folder alone,
+                        // still honoring the files removed from it.
                         window.clearSelection()
-                        window.openCollectionById(id)
+                        window.openCollectionFolder(id, path)
+                    }
+                    onCollectionFolderMoveRequested: function(fromId, toId, path) {
+                        window.transferFolder("move", fromId, toId, path)
+                    }
+                    onCollectionFolderReorderRequested: function(id, from, to) {
+                        FavoritesManager.moveFolderOrder(id, from, to)
                     }
                     onCollectionFolderRemoveRequested: function(id, path) {
                         window.removeFolderFromCollection(id, path)
@@ -722,18 +929,10 @@ ApplicationWindow {
                         collectionFolderMenu.targetPath = path
                         collectionFolderMenu.popup(position.x, position.y)
                     }
-                    onFolderContextMenu: function(path, position) {
+                    onFolderContextMenu: function(path, pinned, position) {
                         folderMenu.targetPath = path
+                        folderMenu.targetPinned = pinned
                         folderMenu.popup(position.x, position.y)
-                    }
-                    onTempFolderSelected: function(path) {
-                        window.clearSelection()
-                        window.favoritesMode = false
-                        controller.openFolderPath(path, AppSettings.recursive)
-                    }
-                    onTempFolderContextMenu: function(path, position) {
-                        tempFolderMenu.targetPath = path
-                        tempFolderMenu.popup(position.x, position.y)
                     }
                 }
             }
@@ -753,29 +952,18 @@ ApplicationWindow {
             }
 
             Text {
-                anchors.left: parent.left
-                anchors.leftMargin: 12
-                anchors.verticalCenter: parent.verticalCenter
-                text: window.favoritesMode
-                      ? (favoritesModel.count + " 个项目")
-                      : controller.statusText
-                color: Theme.secondaryText
-                font.pixelSize: 11
-            }
-
-            Row {
+                objectName: "statusText"
                 anchors.right: parent.right
                 anchors.rightMargin: 12
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: 4
-
-                Text {
-                    visible: controller.busy || window.scanningFavorites
-                    text: "正在加载…"
-                    color: Theme.secondaryText
-                    font.pixelSize: 11
-                    anchors.verticalCenter: parent.verticalCenter
-                }
+                // One place for the status: the loading hint while a scan runs,
+                // the total once it is done.
+                text: (controller.busy || window.scanningFavorites)
+                      ? "正在加载…"
+                      : (window.favoritesMode ? favoritesModel.count + " 个项目"
+                                              : controller.statusText)
+                color: Theme.secondaryText
+                font.pixelSize: 11
             }
         }
     }
@@ -825,7 +1013,9 @@ ApplicationWindow {
                                                           : controller.roots.length > 0
                                                             ? controller.roots[0].path : ""
         onAccepted: {
-            controller.addRoot(selectedFolder)
+            // Added folders only get browsed at first: they appear in the list
+            // unpinned, and the pin button is what keeps them.
+            controller.browseFolder(selectedFolder)
             window.exitFavorites()
         }
     }
@@ -868,6 +1058,13 @@ ApplicationWindow {
         property bool fromSelection: false
 
         onPicked: function(collectionId) {
+            if (window.folderTransfer) {
+                const transfer = window.folderTransfer
+                window.folderTransfer = null
+                window.transferFolder(transfer.action, transfer.from, collectionId,
+                                      transfer.path)
+                return
+            }
             if (window.pickerPaths.length > 0)
                 window.addPathsToCollection(collectionId, window.pickerPaths)
             else
@@ -879,6 +1076,12 @@ ApplicationWindow {
             const id = FavoritesManager.createCollection(name.trim())
             if (id > 0) {
                 window.refreshCollections()
+                if (window.folderTransfer) {
+                    const transfer = window.folderTransfer
+                    window.folderTransfer = null
+                    window.transferFolder(transfer.action, transfer.from, id, transfer.path)
+                    return
+                }
                 if (window.pickerPaths.length > 0)
                     window.addPathsToCollection(id, window.pickerPaths)
                 else
@@ -915,6 +1118,21 @@ ApplicationWindow {
             border.color: Theme.border
         }
 
+        // Only the title text: the default header's square background would
+        // show through the rounded corners.
+        header: Item {
+            implicitHeight: 30
+            Text {
+                anchors.left: parent.left
+                anchors.leftMargin: 16
+                anchors.verticalCenter: parent.verticalCenter
+                text: newCollectionDialog.title
+                color: Theme.text
+                font.pixelSize: 14
+                font.bold: true
+            }
+        }
+
         contentItem: Column {
             spacing: 8
             TextField {
@@ -937,6 +1155,126 @@ ApplicationWindow {
     }
 
     Dialog {
+        id: deleteConfirmDialog
+        objectName: "deleteConfirmDialog"
+        title: "移到回收站"
+        anchors.centerIn: parent
+        width: 384
+        padding: 24
+        topPadding: 18
+        focus: true
+        modal: false
+        closePolicy: Popup.CloseOnEscape
+        onOpened: deleteCancelButton.forceActiveFocus()
+        // A dismissed dialog is a cancelled delete: nothing else happens.
+        onClosed: window.pendingDelete = []
+
+        background: Rectangle {
+            color: Theme.elevated
+            radius: 8
+            border.width: 1
+            border.color: Theme.border
+        }
+
+        // The default header paints a square palette-coloured strip that shows
+        // through the rounded corners; this one is only the title text. The
+        // header starts at the very top edge, so the title brings its own inset
+        // and topPadding below it is the gap left before the message.
+        header: Item {
+            implicitHeight: deleteDialogTitle.implicitHeight + 20
+            Text {
+                id: deleteDialogTitle
+                objectName: "deleteDialogTitle"
+                anchors.left: parent.left
+                anchors.leftMargin: 24
+                anchors.top: parent.top
+                anchors.topMargin: 20
+                text: deleteConfirmDialog.title
+                color: Theme.text
+                font.pixelSize: 16
+                font.bold: true
+            }
+        }
+
+        contentItem: Column {
+            spacing: 16
+
+            Text {
+                objectName: "deleteDialogMessage"
+                width: parent.width
+                wrapMode: Text.Wrap
+                color: Theme.text
+                font.pixelSize: 13
+                text: "将 " + window.pendingDelete.length + " 个项目移到回收站？"
+            }
+            Text {
+                width: parent.width
+                wrapMode: Text.Wrap
+                color: Theme.secondaryText
+                font.pixelSize: 12
+                text: "可以在系统回收站里恢复。"
+            }
+            Row {
+                anchors.right: parent.right
+                spacing: 12
+                layoutDirection: Qt.RightToLeft
+
+                Button {
+                    id: deleteCancelButton
+                    objectName: "deleteCancelButton"
+                    text: "取消"
+                    implicitHeight: 36
+                    implicitWidth: 124
+                    horizontalPadding: 16
+                    onClicked: deleteConfirmDialog.close()
+                    background: Rectangle {
+                        radius: Theme.radius
+                        color: parent.down ? Theme.pressed
+                               : parent.hovered ? Theme.hover : Theme.elevated
+                        border.width: 1
+                        border.color: parent.visualFocus ? Theme.accent : Theme.border
+                    }
+                    contentItem: Text {
+                        text: parent.text
+                        color: Theme.text
+                        font.pixelSize: 13
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+                Button {
+                    objectName: "deleteConfirmButton"
+                    text: "移到回收站"
+                    implicitHeight: 36
+                    implicitWidth: 124
+                    horizontalPadding: 16
+                    onClicked: {
+                        // Runs first: closing the dialog cancels a pending
+                        // delete, and the files are read from it there.
+                        window.confirmFileDeletion()
+                        deleteConfirmDialog.close()
+                    }
+                    background: Rectangle {
+                        radius: Theme.radius
+                        color: parent.down ? Qt.darker(Theme.menuDanger, 1.2)
+                               : parent.hovered ? Qt.lighter(Theme.menuDanger, 1.1)
+                                                : Theme.menuDanger
+                        border.width: 1
+                        border.color: Theme.menuDanger
+                    }
+                    contentItem: Text {
+                        text: parent.text
+                        color: "#ffffff"
+                        font.pixelSize: 13
+                        horizontalAlignment: Text.AlignHCenter
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                }
+            }
+        }
+    }
+
+    Dialog {
         id: renameCollectionDialog
         title: "重命名收藏夹"
         modal: true
@@ -951,6 +1289,21 @@ ApplicationWindow {
             radius: 8
             border.width: 1
             border.color: Theme.border
+        }
+
+        // Only the title text: the default header's square background would
+        // show through the rounded corners.
+        header: Item {
+            implicitHeight: 30
+            Text {
+                anchors.left: parent.left
+                anchors.leftMargin: 16
+                anchors.verticalCenter: parent.verticalCenter
+                text: renameCollectionDialog.title
+                color: Theme.text
+                font.pixelSize: 14
+                font.bold: true
+            }
         }
 
         contentItem: Column {
@@ -1057,6 +1410,20 @@ ApplicationWindow {
                 renameCollectionDialog.open()
             }
         }
+        AppMenuItem {
+            objectName: "collectionMenuDuplicate"
+            text: "复制收藏夹"
+            iconGlyph: "\uE8C8"
+            onTriggered: {
+                const name = window.collectionNameById(collectionMenu.targetId) + " 副本"
+                if (FavoritesManager.duplicateCollection(collectionMenu.targetId, name) > 0) {
+                    window.refreshCollections()
+                    toast.show("已复制收藏夹")
+                } else {
+                    toast.show("复制失败", true)
+                }
+            }
+        }
         AppMenuSeparator {}
         AppMenuItem {
             text: "删除收藏夹"
@@ -1075,6 +1442,9 @@ ApplicationWindow {
         id: folderMenu
         objectName: "folderMenu"
         property string targetPath: ""
+        // Pinned folders are saved in the list; unpinned ones were only opened
+        // for now. The same menu serves both.
+        property bool targetPinned: true
         blurTarget: mainLayer
 
         AppMenuItem {
@@ -1095,10 +1465,29 @@ ApplicationWindow {
             objectName: "folderMenuRecursive"
             text: "包含子文件夹"
             iconGlyph: "\uE8B7"
+            // Only a saved folder carries this setting.
+            visible: folderMenu.targetPinned
+            // A plain ListView of menu items leaves an empty row behind for an
+            // invisible item, so a hidden row keeps no height.
+            height: visible ? 32 : 0
             checkable: true
             checked: window.rootIsRecursive(folderMenu.targetPath)
             onTriggered: controller.setRootRecursion(folderMenu.targetPath,
                                                      window.rootIsRecursive(folderMenu.targetPath) ? 0 : 1)
+        }
+        AppMenuItem {
+            objectName: "folderMenuPin"
+            text: folderMenu.targetPinned ? "取消固定" : "固定到文件夹列表"
+            iconGlyph: folderMenu.targetPinned ? "\uE77A" : "\uE840"
+            onTriggered: {
+                if (folderMenu.targetPinned) {
+                    controller.demoteRoot(folderMenu.targetPath)
+                    toast.show("已取消固定，重启后不再显示")
+                } else {
+                    controller.promoteTempRoot(folderMenu.targetPath)
+                    toast.show("已固定到文件夹列表")
+                }
+            }
         }
         AppMenuItem {
             text: "在资源管理器中显示"
@@ -1107,9 +1496,15 @@ ApplicationWindow {
         }
         AppMenuSeparator {}
         AppMenuItem {
+            objectName: "folderMenuRemove"
             text: "从此列表移除"
             iconGlyph: "\uE738"
-            onTriggered: controller.removeRoot(folderMenu.targetPath)
+            onTriggered: {
+                if (folderMenu.targetPinned)
+                    controller.removeRoot(folderMenu.targetPath)
+                else
+                    controller.removeTempRoot(folderMenu.targetPath)
+            }
         }
     }
 
@@ -1128,9 +1523,17 @@ ApplicationWindow {
             iconGlyph: "\uE838"
             onTriggered: {
                 window.clearSelection()
-                window.favoritesMode = false
-                controller.openFolderPath(collectionFolderMenu.targetPath, AppSettings.recursive)
+                window.openCollectionFolder(collectionFolderMenu.targetCollectionId,
+                                            collectionFolderMenu.targetPath)
             }
+        }
+        AppMenuItem {
+            objectName: "collectionFolderMenuCopy"
+            text: "复制到收藏夹…"
+            iconGlyph: "\uE8C8"
+            onTriggered: window.openPickerForFolderTransfer("copy",
+                                                          collectionFolderMenu.targetCollectionId,
+                                                          collectionFolderMenu.targetPath)
         }
         AppMenuItem {
             text: "在资源管理器中显示"
@@ -1146,52 +1549,6 @@ ApplicationWindow {
             onTriggered: window.removeFolderFromCollection(collectionFolderMenu.targetCollectionId,
                                                           collectionFolderMenu.targetPath)
         }
-    }
-
-    // Right-click menu of a folder that was only opened temporarily.
-    AppMenu {
-        id: tempFolderMenu
-        objectName: "tempFolderMenu"
-        property string targetPath: ""
-        blurTarget: mainLayer
-
-        AppMenuItem {
-            text: "打开"
-            iconGlyph: "\uE838"
-            onTriggered: {
-                window.favoritesMode = false
-                controller.openFolderPath(tempFolderMenu.targetPath, AppSettings.recursive)
-            }
-        }
-        AppMenuItem {
-            objectName: "tempFolderMenuSave"
-            text: "保存到文件夹列表"
-            iconGlyph: "\uE74E"
-            onTriggered: {
-                controller.promoteTempRoot(tempFolderMenu.targetPath)
-                toast.show("已保存到文件夹列表")
-            }
-        }
-        AppMenuItem {
-            text: "在资源管理器中显示"
-            iconGlyph: "\uE838"
-            onTriggered: ShellIntegration.revealInExplorer(tempFolderMenu.targetPath)
-        }
-        AppMenuSeparator {}
-        AppMenuItem {
-            objectName: "tempFolderMenuRemove"
-            text: "从临时文件夹移除"
-            iconGlyph: "\uE738"
-            onTriggered: controller.removeTempRoot(tempFolderMenu.targetPath)
-        }
-    }
-
-    WindowResizer {
-        anchors.fill: parent
-        target: window
-        thickness: 4
-        visible: window.visibility !== Window.FullScreen
-        z: 300
     }
 
     Toast {
@@ -1229,7 +1586,7 @@ ApplicationWindow {
         z: 150
         shown: window.detailShown && window.detailPath.length > 0
         path: window.detailPath
-        backdropSource: mainLayer
+        backdropSource: window.viewerOpen ? viewer : mainLayer
         onCloseRequested: window.detailShown = false
     }
 
@@ -1312,15 +1669,208 @@ ApplicationWindow {
     }
 
     // ---------------------------------------------------------------------
-    // Drag and drop
+    // Drag and drop: files and folders dragged out of Explorer open right away,
+    // including while a photo is filling the window.
     // ---------------------------------------------------------------------
     DropArea {
+        id: dropArea
+        objectName: "dropArea"
         anchors.fill: parent
-        enabled: !window.viewerOpen
+        onEntered: function(drag) {
+            if (!drag.hasUrls) {
+                drag.accepted = false
+                return
+            }
+            // Dropping only opens the item, so the source must not be copied or
+            // moved; a link keeps the original untouched and replaces the shell's
+            // "+复制" drag badge. Fall back to copy where links are not offered.
+            drag.action = (drag.supportedActions & Qt.LinkAction) ? Qt.LinkAction : Qt.CopyAction
+            drag.accepted = true
+            window.dragOverCollectionId = window.collectionUnderDrag(drag.x, drag.y)
+        }
+        onPositionChanged: function(drag) {
+            if (!drag.hasUrls)
+                return
+            window.dragOverCollectionId = window.collectionUnderDrag(drag.x, drag.y)
+        }
+        onExited: window.dragOverCollectionId = -1
         onDropped: function(drop) {
-            if (drop.hasUrls) {
-                controller.handleDroppedUrls(drop.urls)
-                window.favoritesMode = false
+            if (!drop.hasUrls)
+                return
+            const target = window.collectionUnderDrag(drop.x, drop.y)
+            window.dragOverCollectionId = -1
+            // Over a collection the paths are added to it, everything else
+            // opens as usual.
+            if (target > 0) {
+                window.addDroppedToCollection(target, drop.urls)
+                return
+            }
+            if (window.viewerOpen)
+                window.closeViewer()
+            window.favoritesMode = false
+            controller.handleDroppedUrls(drop.urls)
+        }
+    }
+
+    // Right edge of the opened sidebar: drag it to make the panel wider or
+    // narrower, like the splitter in any file browser. Only there while the
+    // sidebar takes layout space; the floating one is sized by the setting too,
+    // but it must not swallow clicks over the grid.
+    Item {
+        id: sidebarResizeGrip
+        objectName: "sidebarResizeGrip"
+        visible: window.sidebarPinned && window.visibility !== Window.FullScreen
+        x: window.sidebarFullWidth - width / 2
+        y: titleBar.visible ? titleBar.height : 0
+        width: 7
+        height: parent.height - y - statusBar.height
+        z: 70
+
+        MouseArea {
+            objectName: "sidebarResizeArea"
+            anchors.fill: parent
+            cursorShape: Qt.SizeHorCursor
+            preventStealing: true
+            property real pressedAtX: 0
+            property int pressedWidth: 0
+            onPressed: function(mouse) {
+                pressedAtX = mapToItem(null, mouse.x, mouse.y).x
+                pressedWidth = window.sidebarFullWidth
+                window.sidebarResizing = true
+                window.freezeGridLayout()
+            }
+            onPositionChanged: function(mouse) {
+                if (!pressed)
+                    return
+                const dx = mapToItem(null, mouse.x, mouse.y).x - pressedAtX
+                // The grip moves with the edge, so the width is always derived
+                // from the width the drag started at, not accumulated per frame.
+                window.sidebarWidthDrag = Math.max(170,
+                                                   Math.min(460, Math.round(pressedWidth + dx)))
+            }
+            onReleased: {
+                if (window.sidebarWidthDrag > 0) {
+                    AppSettings.sidebarWidth = window.sidebarWidthDrag
+                    window.sidebarWidthDrag = 0
+                }
+                if (window.sidebarResizing) {
+                    window.sidebarResizing = false
+                    window.releaseGridLayout()
+                }
+            }
+            onCanceled: {
+                window.sidebarWidthDrag = 0
+                if (window.sidebarResizing) {
+                    window.sidebarResizing = false
+                    window.releaseGridLayout()
+                }
+            }
+        }
+    }
+
+    // A resize would otherwise re-arrange the grid on every frame. The layout is
+    // held at its current width while the window edge or the sidebar edge is
+    // dragged, and reflowed once — with the same card animation the sidebar
+    // slide uses — when the drag ends.
+    property bool windowResizing: false
+    property bool sidebarResizing: false
+    function freezeGridLayout() {
+        if (grid.frozenWidth > 0)
+            return
+        grid.frozenWidth = Math.max(60, grid.laidOutWidth > 0 ? grid.laidOutWidth
+                                                             : grid.availableWidth)
+    }
+    function releaseGridLayout() {
+        if (grid.frozenWidth <= 0)
+            return
+        grid.requestCardTransition()
+        grid.frozenWidth = 0
+    }
+    Connections {
+        target: ShellIntegration
+        function onResizeFinished() {
+            if (!window.windowResizing)
+                return
+            window.windowResizing = false
+            window.releaseGridLayout()
+        }
+    }
+
+    // Maximizing and restoring jump the window to a new size in one go. The grid
+    // holds its arrangement until the new geometry has settled and then reflows
+    // once with the same card animation, instead of snapping to the new rows.
+    property bool maximizePending: false
+    property bool wasMaximized: window.visibility === Window.Maximized
+    onVisibilityChanged: window.applyVisibilityState()
+    function applyVisibilityState() {
+        const maximized = window.visibility === Window.Maximized
+        if (maximized === window.wasMaximized)
+            return
+        window.wasMaximized = maximized
+        window.maximizePending = true
+        window.freezeGridLayout()
+        maximizeSettle.restart()
+    }
+    onWidthChanged: if (maximizePending) maximizeSettle.restart()
+    onHeightChanged: if (maximizePending) maximizeSettle.restart()
+    Timer {
+        id: maximizeSettle
+        interval: 120
+        onTriggered: {
+            if (!window.maximizePending)
+                return
+            window.maximizePending = false
+            window.releaseGridLayout()
+        }
+    }
+
+    // The frame is not drawn, so its grips live here, above every overlay.
+    WindowResizer {
+        objectName: "windowResizer"
+        anchors.fill: parent
+        target: window
+        thickness: 5
+        visible: window.visibility !== Window.FullScreen
+        z: 200000
+        onResizeRequested: {
+            if (window.windowResizing)
+                return
+            window.windowResizing = true
+            window.freezeGridLayout()
+        }
+    }
+
+    // Highlight shown while a drag hovers the window, so the drop target is
+    // obvious before the mouse is released. Over a collection the row itself
+    // lights up instead, because the drop adds to it rather than opening.
+    Rectangle {
+        objectName: "dropHint"
+        anchors.fill: parent
+        anchors.margins: 1
+        radius: Theme.cardRadius
+        color: "transparent"
+        border.width: 2
+        border.color: Theme.accent
+        visible: dropArea.containsDrag && window.dragOverCollectionId <= 0
+        z: 90000
+
+        Rectangle {
+            anchors.top: parent.top
+            anchors.topMargin: 16
+            anchors.horizontalCenter: parent.horizontalCenter
+            width: hintLabel.implicitWidth + 28
+            height: 34
+            radius: 17
+            color: Theme.menuSurface
+            border.width: 1
+            border.color: Theme.menuBorder
+
+            Text {
+                id: hintLabel
+                anchors.centerIn: parent
+                text: "松开以打开"
+                color: Theme.menuText
+                font.pixelSize: 13
             }
         }
     }

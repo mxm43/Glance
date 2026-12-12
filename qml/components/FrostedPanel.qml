@@ -30,7 +30,14 @@ Item {
     onXChanged: refreshBackdrop()
     onYChanged: refreshBackdrop()
     onVisibleChanged: if (visible) Qt.callLater(refreshBackdrop)
+    onBackdropSourceChanged: Qt.callLater(refreshBackdrop)
     Component.onCompleted: Qt.callLater(refreshBackdrop)
+
+    Connections {
+        target: root.parent
+        function onXChanged() { root.refreshBackdrop() }
+        function onYChanged() { root.refreshBackdrop() }
+    }
 
     ShaderEffectSource {
         id: backdrop
@@ -83,7 +90,11 @@ Item {
         anchors.fill: parent
         z: -1
         visible: root.shadow
-        autoPaddingEnabled: true
+        // Keep the original surface, but constrain its shifted shadow to the
+        // same rounded bounds as the tint and blurred backdrop.
+        autoPaddingEnabled: false
+        maskEnabled: true
+        maskSource: glassMask
         shadowEnabled: true
         shadowColor: Theme.dark ? "#70000000" : "#38000000"
         shadowBlur: 0.9
